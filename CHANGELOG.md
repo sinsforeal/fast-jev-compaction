@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.34 - 2026-12-04
+
+- Fix: a repeated HANDOFF NOW order names why the plugin refused the file (eve, tk-klq6rk). eve wrote latest.md voluntarily at 17:19, before the first NOW order at 17:39; on each repeat (17:47, 17:54, 18:06) it read the old file's first and last lines, saw COMPLETE, appended to a side file and ended its turn. The plugin log said `file not complete: older than the order`, the order text did not, so the session had no way to know the file did not count.
+- `nowOrder` takes an optional `refusal` (`hooks/handoff.ts`, `OrderRefusal`, `refusalSentence`); the repeat (step 2) passes the `checkLatest` reason, the file's mtime, the order time the file had to beat (the first order of the cycle) and the session id. The first order's text is unchanged. Stale case, added after the usual order text: `This order is repeated because the plugin checked the file and refused it: <path> was written at HH:MM:SS, before this order at HH:MM:SS, so it does not count. An earlier handover, an old COMPLETE line or a side file (addendum) does not count either. Rewrite <path> in full now with the Write tool (header \`session: <id>\`, last line COMPLETE), start no new work, end the turn.` Times are local 24 h. Same form for missing, a header that does not name the session, a last line that is not COMPLETE, changed while reading, not a file, unreadable.
+- Tests: `tests/forced-handoff.test.ts` gains 4 cases (stale file with exact wording and times, missing, wrong header id, no COMPLETE); the first order is asserted unchanged.
+- Install: `python tools/jev_install.py` in the meta tree, after merge to main.
+
 ## 0.5.33 - 2026-11-24
 
 - Fix: a HANDOFF order whose submit the host dropped is delivered, never left for a person to type (eve, session 801d7b9a, 19:47; the User: "Why is this saying it dropped it? Thats not good enough."). The log said `handoff order submit DROPPED after 1 ms (the session was stopped and nobody has sent input since); the next prompt that enters carries the order`. An idle session at its threshold then sat with no handoff until someone typed, the opposite of what the order is for.

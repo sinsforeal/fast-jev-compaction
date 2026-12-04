@@ -223,11 +223,51 @@ export function soonOrder(visible: number, config: HandoffConfig, latest: string
   return `HANDOFF SOON: unprunable context is ${visible} tokens (limit ${config.handoffForceAt}). Finish the current step, then follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} ending with the line COMPLETE. Do not start new work.`;
 }
 
-export function nowOrder(visible: number | undefined, config: HandoffConfig, latest: string, reason?: string): string {
+/** What a repeated NOW order tells the session about the file it refused (0.5.34). */
+export type OrderRefusal = { reason: string; mtimeMs?: number; orderAt?: number; sessionId: string };
+
+/** Local 24 h time, `HH:MM:SS`, for the stale-file sentence. */
+export function clockText(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+/**
+ * 0.5.34: why the plugin is repeating the order, in plain words. eve (tk-klq6rk, 12-04) had written latest.md
+ * before the first order, read its own old COMPLETE on each repeat and answered with a side file; the log said
+ * "older than the order" but the order text did not.
+ */
+export function refusalSentence(latest: string, refusal: OrderRefusal): string {
+  const rewrite = `Rewrite ${latest} in full now with the Write tool (header \`session: ${refusal.sessionId}\`, last line COMPLETE), start no new work, end the turn.`;
+  const lead = 'This order is repeated because the plugin checked the file and refused it:';
+  switch (refusal.reason) {
+    case 'older than the order': {
+      // orderAt is the FIRST order of this cycle: the time the file had to beat.
+      const written = `${refusal.mtimeMs === undefined ? '' : `at ${clockText(refusal.mtimeMs)}, `}before this order${refusal.orderAt === undefined ? '' : ` at ${clockText(refusal.orderAt)}`},`;
+      return `${lead} ${latest} was written ${written} so it does not count. An earlier handover, an old COMPLETE line or a side file (addendum) does not count either. ${rewrite}`;
+    }
+    case 'missing':
+      return `${lead} ${latest} does not exist. A handover in another file does not count. ${rewrite}`;
+    case 'header does not name this session':
+      return `${lead} the first 10 lines of ${latest} do not name session ${refusal.sessionId}. ${rewrite}`;
+    case 'last line is not COMPLETE':
+      return `${lead} the last non-empty line of ${latest} is not COMPLETE, so it looks unfinished. ${rewrite}`;
+    case 'changed while reading':
+      return `${lead} ${latest} was still changing while it was read. Finish the write, make the last line COMPLETE, touch it no more, end the turn.`;
+    case 'not a file':
+      return `${lead} ${latest} is not a regular file. ${rewrite}`;
+    default:
+      return `${lead} ${latest} could not be read (${refusal.reason}). ${rewrite}`;
+  }
+}
+
+export function nowOrder(visible: number | undefined, config: HandoffConfig, latest: string, reason?: string, refusal?: OrderRefusal): string {
   const cause = reason
     ? `${reason}; current context ${visible === undefined ? 'token count unavailable' : `is ${visible} tokens`} (token limit ${config.handoffForceAt} does not delay this order)`
     : `unprunable context is ${visible} tokens (limit ${config.handoffForceAt})`;
-  return `HANDOFF NOW: ${cause}. Follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} ending with the line COMPLETE now, then end your turn; the session will be cleared and resumed by the plugin.`;
+  const base = `HANDOFF NOW: ${cause}. Follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} ending with the line COMPLETE now, then end your turn; the session will be cleared and resumed by the plugin.`;
+  return refusal ? `${base} ${refusalSentence(latest, refusal)}` : base;
 }
 
 export function resumeOrder(latest: string, config: HandoffConfig): string {
@@ -628,7 +668,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
         await log(`handoff order repeated (${state.forcedOrders - 1} of ${MAX_FORCED_REPEATS}); file not complete: ${check.reason}`);
         const marker = await writeOrderMarker(host, dir, sessionId, { order: 'now', tokens: visible, limit: config.handoffForceAt, attempt: state.forcedOrders, reason: state.forceReason, window: windowNote(config) });
         await log(`handoff order marker rewritten: ${marker} (now, attempt ${state.forcedOrders}, ${visible ?? 'unknown'}/${config.handoffForceAt}; window ${windowNote(config)})`);
-        queueOrder(nowOrder(visible, config, latest, state.forceReason));
+        queueOrder(nowOrder(visible, config, latest, state.forceReason, check.ok ? undefined : { reason: check.reason, mtimeMs: check.mtimeMs, orderAt: fileMustBeAfter(state), sessionId }));
       } else {
         state.gaveUp = true;
         await save(host, sessionId, state);
