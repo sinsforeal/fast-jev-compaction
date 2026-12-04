@@ -279,6 +279,44 @@ describe('registered forced handoff floor', () => {
     expect(h.$.command.run).toHaveBeenCalledTimes(1);
   });
 
+  // eve, tk-klq6rk 12-04: latest.md written voluntarily before the first order; each repeat looked the same and the
+  // session read its old COMPLETE and wrote a side file. 0.5.34: the repeat names the refusal.
+  describe('0.5.34 the repeated NOW order names why the file was refused', () => {
+    const repeatAfter = async (prepare: (h: ReturnType<typeof harness>) => void) => {
+      const h = harness('unset', { orderRepeatGraceMs: 0 }); await force(h);
+      await h.turn(); await h.flush();                            // the turn that asked does not repeat
+      h.advance(100_000); prepare(h);
+      await h.turn(); await h.flush();
+      expect(h.$.prompt.submit).toHaveBeenCalledTimes(2);
+      return { h, first: h.$.prompt.submit.mock.calls[0][0].text as string, repeat: h.$.prompt.submit.mock.calls[1][0].text as string };
+    };
+
+    it('stale file: times, the path, side files do not count, rewrite in full, header id, COMPLETE', async () => {
+      const { h, first, repeat } = await repeatAfter(h => h.put(h.latest, h.good, 1));   // dated before the order
+      expect(first).not.toContain('refused it');                  // the first order is unchanged
+      expect(repeat).toMatch(new RegExp(`${h.latest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} was written at \\d\\d:\\d\\d:\\d\\d, before this order at \\d\\d:\\d\\d:\\d\\d, so it does not count`));
+      expect(repeat).toContain('An earlier handover, an old COMPLETE line or a side file (addendum) does not count either.');
+      expect(repeat).toContain(`Rewrite ${h.latest} in full now with the Write tool (header \`session: ${h.sid}\`, last line COMPLETE), start no new work, end the turn.`);
+      expect(repeat.startsWith(first.slice(0, first.indexOf(' now, then')))).toBe(true);
+    });
+
+    it('missing file', async () => {
+      const { h, repeat } = await repeatAfter(() => {});
+      expect(repeat).toContain(`${h.latest} does not exist`);
+      expect(repeat).toContain('Rewrite');
+    });
+
+    it('header names another session', async () => {
+      const { h, repeat } = await repeatAfter(h => h.put(h.latest, '# Handoff for session someone-else\nbody\nCOMPLETE\n'));
+      expect(repeat).toContain(`do not name session ${h.sid}`);
+    });
+
+    it('last line is not COMPLETE', async () => {
+      const { repeat } = await repeatAfter(h => h.put(h.latest, `# Handoff for session ${h.sid}\nbody\n`));
+      expect(repeat).toContain('is not COMPLETE, so it looks unfinished');
+    });
+  });
+
   it.each(['missing', 'throws'] as const)('clear capability %s fails closed', async mode => {
     const h = harness('unset'); await force(h); h.put(h.latest, h.good);
     if (mode === 'missing') h.$.command.list.mockResolvedValue([]);
@@ -501,7 +539,7 @@ describe('module-loaded callback receipt', () => {
     await h.append('observed delivery', 'receipt-append');
     const disk = h.files.get('F:/temp/jev-floor/.claude/fast-jev-compaction.log')!;
     expect(disk.match(/module-loaded/g)).toHaveLength(1);
-    expect(disk).toContain(`module-loaded hook=fast-jev-compaction@0.5.33/forced-handoff-floor; session=${h.sid}; DISABLE_AUTO_COMPACT=${flag}`);
+    expect(disk).toContain(`module-loaded hook=fast-jev-compaction@0.5.34/forced-handoff-floor; session=${h.sid}; DISABLE_AUTO_COMPACT=${flag}`);
     expect(h.logs.some(line => line.includes('module-loaded'))).toBe(false);
     expect(h.$.ui.toast).not.toHaveBeenCalled();
     expect(disk).not.toContain('private-other-value');
