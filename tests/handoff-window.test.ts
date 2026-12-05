@@ -186,3 +186,61 @@ describe('handoff window.json', () => {
     expect(h.windowLines().at(-1)).toContain('back to options 250000/300000');
   });
 });
+
+describe('0.5.38 orderRoomTokens: HANDOFF NOW goes out a task\'s room before the limit', () => {
+  const nowSubmits = (h: ReturnType<typeof harness>) => h.$.prompt.submit.mock.calls.map(([a]: [{ text: string }]) => a.text).filter((t: string) => t.includes('HANDOFF NOW'));
+
+  it('default room 20000: no NOW at limit minus room minus one (the SOON order only), NOW at the line', async () => {
+    const h = harness();
+    h.setTokens(279_999); await h.turn();
+    expect(h.marker()).toMatchObject({ order: 'soon' });
+    expect(nowSubmits(h)).toEqual([]);
+    const g = harness();
+    g.setTokens(280_000); await g.turn();
+    expect(g.marker()).toMatchObject({ order: 'now', tokens: 280000 });
+    expect(nowSubmits(g)).toHaveLength(1);
+    expect(nowSubmits(g)[0]).toContain('context is 280000 tokens (order line 280000 = limit 300000 minus room 20000)');
+  });
+
+  it('window.json orderRoomTokens overrides the option, alone in the file or with the limits', async () => {
+    const h = harness();
+    h.put(h.win, JSON.stringify({ orderRoomTokens: 50000 }));
+    h.setTokens(250_000); await h.turn();
+    expect(h.marker()).toMatchObject({ order: 'now' });
+    expect(nowSubmits(h)[0]).toContain('(order line 250000 = limit 300000 minus room 50000)');
+    expect(h.windowLines()[0]).toContain('order room 50000');
+    const g = harness({ handoffAt: 200000, handoffForceAt: 250000 });
+    g.put(g.win, JSON.stringify({ handoffAt: 200000, handoffForceAt: 260000, orderRoomTokens: 10000 }));
+    g.setTokens(249_999); await g.turn();
+    expect(g.marker()).toMatchObject({ order: 'soon' });
+    const k = harness({ handoffAt: 200000, handoffForceAt: 260000 });
+    k.put(k.win, JSON.stringify({ orderRoomTokens: 10000 }));
+    k.setTokens(250_000); await k.turn();
+    expect(k.marker()).toMatchObject({ order: 'now' });
+  });
+
+  it('a room of 0, as option or in window.json, restores the order at the limit', async () => {
+    const h = harness({ orderRoomTokens: 0 });
+    h.setTokens(299_999); await h.turn();
+    expect(h.marker()).toMatchObject({ order: 'soon' });
+    h.setTokens(300_000); await h.turn();
+    expect(h.marker()).toMatchObject({ order: 'now' });
+    expect(nowSubmits(h)[0]).toContain('unprunable context is 300000 tokens (limit 300000)');
+    const g = harness();
+    g.put(g.win, JSON.stringify({ orderRoomTokens: 0 }));
+    g.setTokens(299_999); await g.turn();
+    expect(g.marker()).toMatchObject({ order: 'soon' });
+    expect(nowSubmits(g)).toEqual([]);
+  });
+
+  it('a negative or non-number orderRoomTokens rejects the file with a warning', async () => {
+    const h = harness();
+    h.put(h.win, JSON.stringify({ orderRoomTokens: -1 }));
+    await h.turn();
+    expect(h.warnLines()[0]).toContain('orderRoomTokens -1 is negative');
+    const g = harness();
+    g.put(g.win, JSON.stringify({ orderRoomTokens: '20000' }));
+    await g.turn();
+    expect(g.warnLines()[0]).toContain('orderRoomTokens is not a number');
+  });
+});

@@ -45,6 +45,8 @@ const HOOK_DEFAULTS = {
   targetVisibleTokens: 64_000,
   handoffAt: 250_000,
   handoffForceAt: 300_000,
+  /** 0.5.38: HANDOFF NOW goes out this many tokens before handoffForceAt (a session needs room for its smallest task). 0 = at the limit, as before. */
+  orderRoomTokens: 20_000,
   handoffSkillPath: 'docs/HANDOFF_SKILL.md',
   handoffDir: 'var/handoffs',
   minReductionRatio: 0.25,
@@ -60,7 +62,7 @@ const HOOK_DEFAULTS = {
 const PRUNE_HYSTERESIS_TOKENS = 32_000;
 
 // Keep the source identity in failure receipts: an old loaded module can outlive a cache update.
-const HOOK_ID = 'fast-jev-compaction@0.5.37/forced-handoff-floor';
+const HOOK_ID = 'fast-jev-compaction@0.5.38/forced-handoff-floor';
 type EnvHost = { env: { get(name: string): Promise<string | undefined> } };
 async function autoCompactFlag($: EnvHost): Promise<'1' | 'unset' | 'other' | 'unreadable'> {
   try {
@@ -97,6 +99,7 @@ export type HookConfig = CompactOptions & {
   targetVisibleTokens: number;
   handoffAt: number;
   handoffForceAt: number;
+  orderRoomTokens: number;
   handoffDir?: string;
   handoffSkillPath: string;
   minReductionRatio: number;
@@ -149,6 +152,7 @@ export function resolveHookConfig(options: PluginOptions): HookConfig {
     targetVisibleTokens: Math.max(0, Math.floor(optionNumber(options, 'targetVisibleTokens', HOOK_DEFAULTS.targetVisibleTokens))),
     handoffAt: positive(optionNumber(options, 'handoffAt', HOOK_DEFAULTS.handoffAt), HOOK_DEFAULTS.handoffAt),
     handoffForceAt: positive(optionNumber(options, 'handoffForceAt', HOOK_DEFAULTS.handoffForceAt), HOOK_DEFAULTS.handoffForceAt),
+    orderRoomTokens: Math.max(0, Math.floor(optionNumber(options, 'orderRoomTokens', HOOK_DEFAULTS.orderRoomTokens))),
     handoffSkillPath: optionString(options, 'handoffSkillPath') ?? HOOK_DEFAULTS.handoffSkillPath,
     minReductionRatio: optionNumber(
       options,
@@ -560,14 +564,14 @@ async function resolvedCwd($: CwdHost): Promise<string | undefined> {
 
 /**
  * 0.5.10: per-tree handoff window. `<resolved handoffDir>/window.json` =
- * { "handoffAt": 200000, "handoffForceAt": 250000, "arm": "B", "until": "..." } overrides the options
+ * { "handoffAt": 200000, "handoffForceAt": 250000, "orderRoomTokens": 20000, "arm": "B", "until": "..." } overrides the options
  * for that tree and is re-read on every use, cached by mtime (an unchanged file costs one stat).
  * Missing: options win, silent. Bad JSON, non-numbers or handoffAt under 50000: options win, one warning per mtime.
  */
 const WINDOW_FILE = 'window.json';
 const WINDOW_MIN_AT = 50_000;
 /** standing: StandingOptions = on; null = `{enabled:false}`; standingError = the key is bad (the file's other keys stay in force, 0.5.19). */
-type WindowFile = { handoffAt?: number; handoffForceAt?: number; idleWarmMinutes?: number; idleWarmMax?: number; arm?: string; until?: string; standing?: StandingOptions | null; standingError?: string };
+type WindowFile = { handoffAt?: number; handoffForceAt?: number; orderRoomTokens?: number; idleWarmMinutes?: number; idleWarmMax?: number; arm?: string; until?: string; standing?: StandingOptions | null; standingError?: string };
 type WindowState = {
   /** path -> parse result of the file at that mtime (value undefined = rejected). */
   cache: Map<string, { mtimeMs: number; value?: WindowFile }>;
@@ -581,7 +585,7 @@ type WindowHost = LogHost & CwdHost & {
 };
 /** idleWarm*: the effective per-tree warm (0.5.12). `warmFromFile` = window.json carries a warm key (log only). */
 type EffectiveWindow = {
-  handoffAt: number; handoffForceAt: number; windowSource: string;
+  handoffAt: number; handoffForceAt: number; orderRoomTokens: number; windowSource: string;
   idleWarmMinutes: number; idleWarmMax: number; warmFromFile: boolean;
   /** 0.5.19: the tree's standing options when window.json has `standing.enabled`; absent = 0.5.18 behaviour. */
   standing?: StandingOptions;
@@ -589,7 +593,7 @@ type EffectiveWindow = {
 
 function optionsWindow(configured: HookConfig): EffectiveWindow {
   return {
-    handoffAt: configured.handoffAt, handoffForceAt: configured.handoffForceAt, windowSource: 'options',
+    handoffAt: configured.handoffAt, handoffForceAt: configured.handoffForceAt, orderRoomTokens: configured.orderRoomTokens, windowSource: 'options',
     idleWarmMinutes: configured.idleWarmMinutes, idleWarmMax: configured.idleWarmMax, warmFromFile: false,
   };
 }
@@ -612,7 +616,7 @@ function parseWindowFile(text: string): WindowFile | string {
     out[key] = Math.floor(v);
   }
   // 0.5.12: same rule as handoffAt: a non-number or negative value rejects the whole file.
-  for (const key of ['idleWarmMinutes', 'idleWarmMax'] as const) {
+  for (const key of ['idleWarmMinutes', 'idleWarmMax', 'orderRoomTokens'] as const) {
     if (rec[key] === undefined) continue;
     const v = rec[key];
     if (typeof v !== 'number' || !Number.isFinite(v)) return `${key} is not a number`;
@@ -622,9 +626,9 @@ function parseWindowFile(text: string): WindowFile | string {
   const standing = parseStandingOptions(rec.standing);
   if (typeof standing === 'string') out.standingError = standing;
   else if (standing !== undefined) out.standing = standing;
-  if (out.handoffAt === undefined && out.handoffForceAt === undefined && out.idleWarmMinutes === undefined && out.idleWarmMax === undefined) {
+  if (out.handoffAt === undefined && out.handoffForceAt === undefined && out.idleWarmMinutes === undefined && out.idleWarmMax === undefined && out.orderRoomTokens === undefined) {
     if (out.standingError !== undefined) return out.standingError;
-    if (out.standing === undefined) return 'no handoffAt, handoffForceAt, idleWarmMinutes or idleWarmMax';
+    if (out.standing === undefined) return 'no handoffAt, handoffForceAt, orderRoomTokens, idleWarmMinutes or idleWarmMax';
   }
   if (out.handoffAt !== undefined && out.handoffAt < WINDOW_MIN_AT) return `handoffAt ${out.handoffAt} is below ${WINDOW_MIN_AT}`;
   if (out.handoffForceAt !== undefined && out.handoffForceAt <= 0) return `handoffForceAt ${out.handoffForceAt} is not positive`;
@@ -666,7 +670,7 @@ async function effectiveWindow($: WindowHost, configured: HookConfig, dir: strin
         const force = Math.max(entry.value.handoffForceAt ?? configured.handoffForceAt, at);
         const warmMax = entry.value.idleWarmMax && entry.value.idleWarmMax > 0 ? entry.value.idleWarmMax : configured.idleWarmMax; // 0 = option, as for the option itself
         result = {
-          handoffAt: at, handoffForceAt: force,
+          handoffAt: at, handoffForceAt: force, orderRoomTokens: entry.value.orderRoomTokens ?? configured.orderRoomTokens,
           windowSource: entry.value.arm ? `window.json (arm ${entry.value.arm})` : 'window.json',
           idleWarmMinutes: entry.value.idleWarmMinutes ?? configured.idleWarmMinutes, idleWarmMax: warmMax,
           warmFromFile: entry.value.idleWarmMinutes !== undefined || entry.value.idleWarmMax !== undefined,
@@ -677,16 +681,17 @@ async function effectiveWindow($: WindowHost, configured: HookConfig, dir: strin
     const warmText = result.warmFromFile
       ? `, idle warm ${result.idleWarmMinutes > 0 ? `${result.idleWarmMinutes} min x${result.idleWarmMax}` : 'off'}`
       : '';
+    const roomText = result.orderRoomTokens !== configured.orderRoomTokens ? `, order room ${result.orderRoomTokens}` : '';
     const standingText = result.standing
       ? `, standing on (min ${result.standing.minTokens} tokens, User quiet ${result.standing.userQuietMinutes} min, cold margin ${result.standing.coldMarginMinutes} min)`
       : '';
-    const key = `${result.windowSource} ${result.handoffAt}/${result.handoffForceAt}${warmText}${standingText}`;
+    const key = `${result.windowSource} ${result.handoffAt}/${result.handoffForceAt}${roomText}${warmText}${standingText}`;
     const before = state.last.get(path) ?? `options ${options.handoffAt}/${options.handoffForceAt}`;
     if (key !== before) {
       state.last.set(path, key);
       await appendLog($, await tag($, result.windowSource === 'options'
         ? `handoff window back to options ${result.handoffAt}/${result.handoffForceAt}`
-        : `handoff window ${result.handoffAt}/${result.handoffForceAt}${warmText}${standingText} from ${result.windowSource}${state.cache.get(path)?.value?.until ? ` until ${state.cache.get(path)!.value!.until}` : ''}`));
+        : `handoff window ${result.handoffAt}/${result.handoffForceAt}${roomText}${warmText}${standingText} from ${result.windowSource}${state.cache.get(path)?.value?.until ? ` until ${state.cache.get(path)!.value!.until}` : ''}`));
     }
   } catch { result = options; }
   return result;
