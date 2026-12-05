@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.36 - 2026-12-04
+
+- Fix: the `module-loaded` receipt's `hook=fast-jev-compaction@<version>/...` now takes its version from the plugin's own `.claude-plugin/plugin.json` (imported once at module load), not a hand-bumped literal. 0.5.35 shipped with the literal still at 0.5.34, so the receipt said 0.5.34 and meta's `tools/plugin_load_check.py` reported eve's 0.5.35 window as "plugin NOT loaded (loaded 0.5.34, installed 0.5.35)". If the import fails, the literal (now 0.5.36) is used and a `hook-id-fallback` line is logged after the receipt.
+- Tests: `tests/forced-handoff.test.ts` (receipt version equals plugin.json, package.json and marketplace.json agree). `tsconfig.hooks.json` gains `resolveJsonModule`.
+
 ## 0.5.35 - 2026-12-04
 
 - Fix: a session that writes its complete handover on its own is cleared and resumed from it (tk-d3d737; advisor 12-04 18:37, eve 17:19). `checkLatest` refused any file not newer than the order ("older than the order"), so a session that finished latest.md before the order carried on, got the order and was refused.

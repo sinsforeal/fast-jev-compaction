@@ -7,6 +7,9 @@ import { collectPins, pinStoreKey, readPinProvenance, readPinRecord } from '../h
 import { CLEAR_RETRY_COOLDOWN_MS, MAX_CLEAR_FAILURES,MAX_FORCED_REPEATS, pendingOrders } from '../hooks/handoff.ts';
 import { platformSource } from '../hooks/platform.ts';
 import type { Message } from '../src/types.js';
+import pluginManifest from '../.claude-plugin/plugin.json';
+import packageManifest from '../package.json';
+import marketplace from '../.claude-plugin/marketplace.json';
 
 const m = (role: Message['role'], text: string, extra = {}): Message => ({ role, text, toolUses: [], ...extra });
 const chars = (rows: readonly Message[]) => rows.reduce((n, row) => n + messageChars(row), 0);
@@ -530,6 +533,18 @@ describe('0.5.15 order delivery when the plugin own submit never reaches the mod
   });
 });
 
+describe('0.5.36 the hook id version is the manifest version', () => {
+  it('module-loaded receipt carries the version of .claude-plugin/plugin.json, and every release file agrees', async () => {
+    const h = harness('1');
+    await h.turn();
+    const disk = h.files.get('F:/temp/jev-floor/.claude/fast-jev-compaction.log')!;
+    const loaded = /module-loaded hook=fast-jev-compaction@([^/]+)\/forced-handoff-floor/.exec(disk);
+    expect(loaded?.[1]).toBe(pluginManifest.version);
+    expect(packageManifest.version).toBe(pluginManifest.version);
+    expect((marketplace as any).plugins[0].version).toBe(pluginManifest.version);
+  });
+});
+
 describe('module-loaded callback receipt', () => {
   it.each(['1', 'unset', 'unreadable', 'other'] as const)('records build, full session and env read result %s on disk only, once', async flag => {
     const h = harness(flag);
@@ -539,7 +554,9 @@ describe('module-loaded callback receipt', () => {
     await h.append('observed delivery', 'receipt-append');
     const disk = h.files.get('F:/temp/jev-floor/.claude/fast-jev-compaction.log')!;
     expect(disk.match(/module-loaded/g)).toHaveLength(1);
-    expect(disk).toContain(`module-loaded hook=fast-jev-compaction@0.5.34/forced-handoff-floor; session=${h.sid}; DISABLE_AUTO_COMPACT=${flag}`);
+    // 0.5.36: the version is plugin.json's own, never a literal that a release can forget to bump.
+    expect(disk).toContain(`module-loaded hook=fast-jev-compaction@${pluginManifest.version}/forced-handoff-floor; session=${h.sid}; DISABLE_AUTO_COMPACT=${flag}`);
+    expect(disk).not.toContain('hook-id-fallback');
     expect(h.logs.some(line => line.includes('module-loaded'))).toBe(false);
     expect(h.$.ui.toast).not.toHaveBeenCalled();
     expect(disk).not.toContain('private-other-value');
