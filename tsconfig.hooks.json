@@ -5,7 +5,6 @@
     "types": [],
     "module": "esnext",
     "moduleResolution": "bundler",
-    "resolveJsonModule": true,
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noEmit": true,
