@@ -11,6 +11,8 @@ import { detectWindows, nativeWindowsPath } from './platform.js';
 export type HandoffConfig = {
   handoffAt: number;
   handoffForceAt: number;
+  /** 0.5.38: NOW goes out at handoffForceAt minus this many tokens; absent or 0 = at handoffForceAt. */
+  orderRoomTokens?: number;
   handoffDir?: string;
   handoffSkillPath?: string;
   /** 0.5.10: where handoffAt/handoffForceAt came from, e.g. `options` or `window.json (arm B)`. Logged with each order. */
@@ -249,6 +251,11 @@ export function windowNote(config: HandoffConfig): string {
   return `${config.handoffAt}/${config.handoffForceAt} from ${config.windowSource ?? 'options'}`;
 }
 
+/** 0.5.38: the context size at which HANDOFF NOW goes out: the limit minus the room a session needs for its smallest task. */
+export function orderLine(config: HandoffConfig): number {
+  return Math.max(1, config.handoffForceAt - Math.max(0, config.orderRoomTokens ?? 0));
+}
+
 export function soonOrder(visible: number, config: HandoffConfig, latest: string): string {
   return `HANDOFF SOON: unprunable context is ${visible} tokens (limit ${config.handoffForceAt}). Finish the current step, then follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} ending with the line COMPLETE. Do not start new work.`;
 }
@@ -295,7 +302,7 @@ export function refusalSentence(latest: string, refusal: OrderRefusal): string {
 export function nowOrder(visible: number | undefined, config: HandoffConfig, latest: string, reason?: string, refusal?: OrderRefusal): string {
   const cause = reason
     ? `${reason}; current context ${visible === undefined ? 'token count unavailable' : `is ${visible} tokens`} (token limit ${config.handoffForceAt} does not delay this order)`
-    : `unprunable context is ${visible} tokens (limit ${config.handoffForceAt})`;
+    : `unprunable context is ${visible} tokens${config.orderRoomTokens ? ` (order line ${orderLine(config)} = limit ${config.handoffForceAt} minus room ${config.orderRoomTokens})` : ` (limit ${config.handoffForceAt})`}`;
   const base = `HANDOFF NOW: ${cause}. Follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} ending with the line COMPLETE now, then end your turn; the session will be cleared and resumed by the plugin.`;
   return refusal ? `${base} ${refusalSentence(latest, refusal)}` : base;
 }
@@ -765,7 +772,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
   }
 
   // 3. A ratio failure is a real reason, not a fabricated 300k token count.
-  const thresholdForce = ctx.thresholdsEnabled !== false && visible !== undefined && visible >= config.handoffForceAt;
+  const thresholdForce = ctx.thresholdsEnabled !== false && visible !== undefined && visible >= orderLine(config);
   if (state.forceReason !== undefined || thresholdForce) {
     if (state.forcedOrders === 0) {
       state.forcedOrders = 1;
@@ -773,7 +780,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
       state.firstOrderAt = state.orderAt;
       await save(host, sessionId, state);
       const marker = await writeOrderMarker(host, dir, sessionId, { order: 'now', tokens: visible, limit: config.handoffForceAt, attempt: state.forcedOrders, reason: state.forceReason, window: windowNote(config) });
-      const cause = state.forceReason ? `forced by ${state.forceReason}; actual context tokens ${visible ?? 'unavailable'}` : `at ~${visible} tokens (limit ${config.handoffForceAt})`;
+      const cause = state.forceReason ? `forced by ${state.forceReason}; actual context tokens ${visible ?? 'unavailable'}` : `at ~${visible} tokens (order line ${orderLine(config)} = limit ${config.handoffForceAt} minus room ${config.orderRoomTokens ?? 0})`;
       await log(`handoff order NOW ${cause}; window ${windowNote(config)}; marker ${marker} (order now); expecting ${latest}`);
       queueOrder(nowOrder(visible, config, latest, state.forceReason));
     }
