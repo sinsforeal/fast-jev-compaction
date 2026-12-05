@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.35 - 2026-12-04
+
+- Fix: a session that writes its complete handover on its own is cleared and resumed from it (tk-d3d737; advisor 12-04 18:37, eve 17:19). `checkLatest` refused any file not newer than the order ("older than the order"), so a session that finished latest.md before the order carried on, got the order and was refused.
+- (a) No order out: at a Stop, a complete `<handoffDir>/<sid>/latest.md` naming this session and newer than the session's last clear or resume is the handoff; the same clear and resume as the order path (log `handoff complete on its own (<path>); clearing ...`). Never for an incomplete, missing or other-session file, nor a compaction's request.
+- (b) Order out: the file must be newer than the last resume (`resumed.json`: plugin `{at, mtime}`, SessionStart `{files:[{at, mtime_ns}]}`, standing `{at}`), not only newer than the order; a file from before the last resume is still "older than the order". A session never resumed: the floor is the older of the order and the first time this plugin process saw the session.
+- The clear now puts `resumed.json` back when the clear did not happen (it was left naming a resume that never was, which would have refused the retry).
+- Tests: `tests/forced-handoff.test.ts` gains 6 cases.
+- Install: `python tools/jev_install.py` in the meta tree, after merge to main.
+
 ## 0.5.34 - 2026-12-04
 
 - Fix: a repeated HANDOFF NOW order names why the plugin refused the file (eve, tk-klq6rk). eve wrote latest.md voluntarily at 17:19, before the first NOW order at 17:39; on each repeat (17:47, 17:54, 18:06) it read the old file's first and last lines, saw COMPLETE, appended to a side file and ended its turn. The plugin log said `file not complete: older than the order`, the order text did not, so the session had no way to know the file did not count.

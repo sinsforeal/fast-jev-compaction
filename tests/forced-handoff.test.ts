@@ -789,3 +789,84 @@ describe('0.5.33 a dropped order submit falls through to delivery', () => {
     expect(seen[0].context.join('\n')).toContain(order);
   });
 });
+
+// tk-d3d737 (advisor 12-04 18:37, eve 17:19): a session wrote its complete handover on its own before any order; it carried
+// on, the order fired and the older file was refused "older than the order". 0.5.35: the floor is the last clear or
+// resume (resumed.json), or, never resumed, the time the plugin first saw the session.
+describe('0.5.35 a handover the session wrote on its own', () => {
+  const resumeMarker = (h: ReturnType<typeof harness>, at: number) =>
+    h.put(`${h.root}/resumed.json`, JSON.stringify({ by: 'plugin', file: h.latest, mtime: at - 5, at: new Date(at).toISOString() }), 1);
+
+  it('a complete file with no order out clears at the next Stop', async () => {
+    const h = harness('unset');
+    await h.turn(); await h.flush();                       // the plugin sees the session
+    expect(h.$.command.run).not.toHaveBeenCalled();
+    h.put(h.latest, h.good);
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).toHaveBeenCalledTimes(1);
+    expect(h.logs.some(line => line.includes(`handoff complete on its own (${h.latest}); clearing`))).toBe(true);
+    expect(h.$.prompt.submit.mock.calls.at(-1)[0].text).toContain('HANDOFF RESUME');
+    expect(h.store.has(`handoff:${h.sid}`)).toBe(false);
+  });
+
+  it('a complete file from before the last resume never clears, one written after it does', async () => {
+    const h = harness('unset');
+    await h.turn(); await h.flush();
+    h.put(h.latest, h.good, 1500);
+    resumeMarker(h, 3000);
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).not.toHaveBeenCalled();
+    h.put(h.latest, h.good, 3001);
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).toHaveBeenCalledTimes(1);
+  });
+
+  it('an incomplete, other-session or missing file never clears', async () => {
+    for (const kind of ['incomplete', 'other session', 'missing'] as const) {
+      const h = harness('unset');
+      await h.turn(); await h.flush();
+      if (kind === 'incomplete') h.put(h.latest, `# Handoff for session ${h.sid}\nbody\n`);
+      if (kind === 'other session') h.put(h.latest, '# Handoff for session another-session\nbody\nCOMPLETE\n');
+      await h.turn(); await h.flush();
+      await h.turn(); await h.flush();
+      expect(h.$.command.run, kind).not.toHaveBeenCalled();
+      expect(h.$.prompt.submit, kind).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a failed clear puts the resume marker back, so the next Stop retries the same file', async () => {
+    const h = harness('unset');
+    await h.turn(); await h.flush();
+    h.put(h.latest, h.good);
+    h.$.command.run.mockRejectedValueOnce(new Error('clear refused'));
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).toHaveBeenCalledTimes(1);
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).toHaveBeenCalledTimes(2);
+  });
+
+  it('with an order out, a complete file written after the last resume counts though it is older than the order', async () => {
+    const h = harness('unset');
+    await h.turn(); await h.flush();
+    h.put(h.latest, h.good);                               // written before the order, on its own
+    h.advance(10);
+    await force(h);                                        // the order fires after the file exists
+    expect(h.store.get(`handoff:${h.sid}`)).toMatchObject({ forcedOrders: 1 });
+    expect(h.mtimes.get(h.latest)!).toBeLessThan(h.store.get(`handoff:${h.sid}`) ? (h.store.get(`handoff:${h.sid}`) as { orderAt: number }).orderAt : 0);
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).toHaveBeenCalledTimes(1);
+    expect(h.logs.some(line => line.includes('older than the order'))).toBe(false);
+  });
+
+  it('with an order out, a file from before the last resume is still refused as older than the order', async () => {
+    const h = harness('unset');
+    await h.turn(); await h.flush();
+    h.put(h.latest, h.good);
+    h.advance(10);
+    resumeMarker(h, h.getNow() + 5);                       // a resume after the file was written
+    await force(h);
+    await h.turn(); await h.flush();
+    expect(h.$.command.run).not.toHaveBeenCalled();
+    expect(h.$.prompt.submit.mock.calls.every(([input]: [{ text: string }]) => !input.text.startsWith('HANDOFF RESUME'))).toBe(true);
+  });
+});

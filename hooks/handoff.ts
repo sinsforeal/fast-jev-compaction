@@ -84,6 +84,36 @@ export const ORDER_REPEAT_GRACE_MS = 5 * 60_000;
 export function fileMustBeAfter(state: Pick<HandoffState, 'orderAt' | 'firstOrderAt'>): number | undefined {
   return state.firstOrderAt ?? state.orderAt;
 }
+/**
+ * 0.5.35: when this plugin process first ran a handoff step for a session (clock.now). The floor of a session that
+ * was never cleared or resumed: a handover newer than this was written while the plugin watched the session.
+ * In memory only: a reload moves it later, which can only make the plugin more careful.
+ */
+const firstSeen = new Map<string, number>();
+/** Tests only: a session id reused by the next case must be seen afresh. */
+export function resetFirstSeen(): void { firstSeen.clear(); }
+
+/**
+ * 0.5.35: the time of the session's last clear or resume, from `<dir>/<sid>/resumed.json`. Three writers: the plugin's
+ * own clear `{by, file, mtime, at}`, the SessionStart hook `{files: [{file, mtime_ns, at, source}]}` and standing.ts
+ * `{by, standing, file, at}`. The newest `at` or consumed-file mtime wins; undefined = no marker, never resumed.
+ */
+export function lastResumeAt(raw: string): number | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return undefined; }
+  const rows = parsed && typeof parsed === 'object' && Array.isArray((parsed as { files?: unknown }).files) ? (parsed as { files: unknown[] }).files : [parsed];
+  let newest: number | undefined;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as { at?: unknown; mtime?: unknown; mtime_ns?: unknown };
+    const times: number[] = [];
+    if (typeof r.at === 'string') times.push(Date.parse(r.at));
+    if (typeof r.mtime === 'number') times.push(r.mtime);
+    if (typeof r.mtime_ns === 'number') times.push(r.mtime_ns / 1e6);
+    for (const t of times) if (Number.isFinite(t) && (newest === undefined || t > newest)) newest = t;
+  }
+  return newest;
+}
 export const MAX_CLEAR_FAILURES = 3;
 /** 0.5.16: after a burst of failed clears, the next burst waits this long; retries never stop for good. */
 export const CLEAR_RETRY_COOLDOWN_MS = 10 * 60_000;
@@ -451,13 +481,37 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     const alt = `${tree.replace(/[\\/]+$/, '')}${tree.includes('\\') && !tree.includes('/') ? '\\' : '/'}var${tree.includes('\\') && !tree.includes('/') ? '\\' : '/'}handoffs`;
     if (alt !== dir && !altDirs.includes(alt)) altDirs.push(alt);
   }
-  const checkAny = async (orderAt: number): Promise<FileCheck> => {
-    const first = await checkLatest(host, latest, sessionId, orderAt);
+  if (!firstSeen.has(sessionId)) {
+    try { firstSeen.set(sessionId, await host.clock.now()); } catch { /* a host without a readable clock: the order alone is the floor */ }
+  }
+  /**
+   * 0.5.35: the time a handover file must be newer than. After a clear or resume: that moment (resumed.json). Never
+   * resumed: the older of the order and the first time this plugin saw the session, so a handover the session wrote
+   * on its own before the order counts. Read once per directory per step: the clear itself writes resumed.json
+   * before its last check, and the file it is clearing for must not be refused by that marker.
+   */
+  const resumes = new Map<string, number | undefined>();
+  const thresholdFor = async (d: string, orderAt: number | undefined): Promise<number> => {
+    if (!resumes.has(d)) {
+      let at: number | undefined;
+      try {
+        const marker = sessionFile(d, sessionId, 'resumed.json');
+        if (await host.fs.exists(marker)) at = lastResumeAt(await host.fs.read(marker));
+      } catch { at = undefined; }
+      resumes.set(d, at);
+    }
+    const resumed = resumes.get(d);
+    if (resumed !== undefined) return resumed;
+    return Math.min(orderAt ?? Infinity, firstSeen.get(sessionId) ?? Infinity);
+  };
+  /** `orderAt` undefined = no order is out (the session's own handover): only the resume/first-seen floor applies. */
+  const checkAny = async (orderAt: number | undefined): Promise<FileCheck> => {
+    const first = await checkLatest(host, latest, sessionId, await thresholdFor(activeDir, orderAt));
     if (first.ok || (first.reason !== 'missing' && first.reason !== 'older than the order')) return first;
     for (const alt of altDirs) {
       const path = sessionFile(alt, sessionId, 'latest.md');
       if (path === latest) continue;
-      const found = await checkLatest(host, path, sessionId, orderAt);
+      const found = await checkLatest(host, path, sessionId, await thresholdFor(alt, orderAt));
       if (!found.ok) continue;
       await log(`handoff: expected ${latest} is ${first.reason}; accepting the complete ${path} (session ${sessionId.slice(0, 8)}) from the tree root`);
       latest = path; activeDir = alt;
@@ -549,10 +603,11 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     state.clearFailures = 0;
     await save(host, sessionId, state);
   }
-  // 1. An order is out: is the file complete and newer than it?
-  if (!ctx.requestOnly && state.orderAt !== undefined && !state.clearBlocked && state.clearFailures < MAX_CLEAR_FAILURES) {
-    const check = await checkAny(fileMustBeAfter(state)!);
-    if (check.ok) {
+  /**
+   * The file `checkAny` just accepted starts the clear and the resume. `orderAt` undefined = 0.5.35 own handover,
+   * no order out. Every later check in the detached work asks the same question again.
+   */
+  const startClear = async (orderAt: number | undefined): Promise<void> => {
       const canClear = await clearAvailable(host);
       // Another completion can schedule a clear while capability lookup is awaiting.
       if (pendingClears.has(sessionId)) return;
@@ -565,26 +620,32 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
       }
       pendingClears.add(sessionId);
       detach(async () => {
+        /** 0.5.35: the marker is a resume time now; a clear that did not happen puts back what it overwrote. */
+        let undoMarker: (() => Promise<void>) | undefined;
         try {
           await pause(host);
           if (await host.session.id() !== sessionId) return;
           // The file may have changed since the hook queued this work. Revalidate
           // after the detached delay; a stale/incomplete/missing file never clears.
-          const fresh = await checkAny(fileMustBeAfter(state)!);
+          const fresh = await checkAny(orderAt);
           if (!fresh.ok) {
             await log(`handoff changed before clear (${fresh.reason}); context retained`);
             return;
           }
           // resumed.json first: the SessionStart hook skips a file this names.
-          await host.fs.write(sessionFile(activeDir, sessionId, 'resumed.json'), JSON.stringify({
+          const markerPath = sessionFile(activeDir, sessionId, 'resumed.json');
+          let prior = '{}';
+          try { if (await host.fs.exists(markerPath)) prior = await host.fs.read(markerPath); } catch { prior = '{}'; }
+          undoMarker = async () => { try { await host.fs.write(markerPath, prior); } catch { /* the marker stays; the next clear rewrites it */ } };
+          await host.fs.write(markerPath, JSON.stringify({
             by: 'plugin', file: latest, mtime: fresh.mtimeMs, at: new Date().toISOString(),
           }));
           if (await host.session.id() !== sessionId) return;
-          await log(`handoff complete (${latest}); clearing the session and resuming from the file`);
+          await log(`handoff complete${orderAt === undefined ? ' on its own' : ''} (${latest}); clearing the session and resuming from the file`);
           if (await host.session.id() !== sessionId) return;
           // Marker writes and logs await host calls too. Nothing may clear a file
           // replaced during those awaits, or resume from a marker for another version.
-          const final = await checkAny(fileMustBeAfter(state)!);
+          const final = await checkAny(orderAt);
           if (!final.ok || final.mtimeMs !== fresh.mtimeMs || final.size !== fresh.size) {
             await log(`handoff changed immediately before clear (${final.ok ? 'file replaced' : final.reason}); context retained`);
             return;
@@ -627,6 +688,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
               return;
             }
           }
+          undoMarker = undefined; // the clear went through: the marker is true from here on
           const newId = await followSessionId(host, activeDir, sessionId, latest, log, ctx.onIdChanged);
           await clearOrderMarker(host, dir, sessionId, log);
           if (newId && newId !== sessionId) await clearOrderMarker(host, dir, newId, log);
@@ -642,8 +704,18 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
             await log('handoff resume submit failed after the clear');
           }
           await host.store.delete(stateKey(sessionId));
-        } finally { pendingClears.delete(sessionId); }
+        } finally {
+          if (undoMarker) await undoMarker();
+          pendingClears.delete(sessionId);
+        }
       });
+  };
+
+  // 1. An order is out: is the file complete and newer than it (or than the last resume, 0.5.35)?
+  if (!ctx.requestOnly && state.orderAt !== undefined && !state.clearBlocked && state.clearFailures < MAX_CLEAR_FAILURES) {
+    const check = await checkAny(fileMustBeAfter(state));
+    if (check.ok) {
+      await startClear(fileMustBeAfter(state));
       return;
     }
     // 2. Outstanding forced order, file not complete: repeat once per turn, capped.
@@ -680,6 +752,17 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     if (state.gaveUp) return;
   }
   if (state.gaveUp || state.clearBlocked) return;
+
+  // 0.5.35: no order is out, but the session wrote its complete handover on its own (tk-d3d737: it carried on, the order
+  // fired later and the older file was refused). A complete file of this session newer than its last clear or resume is
+  // the handoff. Never for an incomplete, missing or other-session file (checkLatest), nor a compaction's request.
+  if (!ctx.requestOnly && state.orderAt === undefined && state.clearFailures < MAX_CLEAR_FAILURES) {
+    const own = await checkAny(undefined);
+    if (own.ok) {
+      await startClear(undefined);
+      return;
+    }
+  }
 
   // 3. A ratio failure is a real reason, not a fabricated 300k token count.
   const thresholdForce = ctx.thresholdsEnabled !== false && visible !== undefined && visible >= config.handoffForceAt;
