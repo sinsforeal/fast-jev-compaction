@@ -179,7 +179,7 @@ The UI diagnostics themselves are not sent as model context. All receipts remain
 in `~/.claude/fast-jev-compaction.log`; log failures never alter the cut.
 
 The first registered callback per session writes a disk-only `module-loaded`
-receipt with `hook=fast-jev-compaction@0.5.34/forced-handoff-floor`, the full session
+receipt with `hook=fast-jev-compaction@<version>/forced-handoff-floor` (the version is read from the plugin's own `.claude-plugin/plugin.json` at module load, e.g. `0.5.36`; when that import fails a literal is used and a `hook-id-fallback` line follows), the full session
 id and `DISABLE_AUTO_COMPACT=1|unset|other|unreadable`. It never logs an arbitrary
 environment value or error. Registration alone writes nothing; callback reload
 may emit a new receipt for the same session. Require a fresh intended-session

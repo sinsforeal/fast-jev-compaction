@@ -60,7 +60,22 @@ const HOOK_DEFAULTS = {
 const PRUNE_HYSTERESIS_TOKENS = 32_000;
 
 // Keep the source identity in failure receipts: an old loaded module can outlive a cache update.
-const HOOK_ID = 'fast-jev-compaction@0.5.34/forced-handoff-floor';
+// 0.5.36: the version comes from this plugin's own .claude-plugin/plugin.json, read once when the module loads, so a
+// release can never leave it behind (0.5.35 shipped saying 0.5.34 and tools/plugin_load_check.py called eve's window
+// "not loaded"). The hooks environment has no fs, so the manifest is imported, not read; if that import fails the literal
+// below stands and the receipt path logs the failure (`hook-id-fallback`).
+const HOOK_ID_FALLBACK = 'fast-jev-compaction@0.5.36/forced-handoff-floor';
+type HookIdRead = { id: string; fallbackWhy?: string };
+const HOOK_ID_READ: Promise<HookIdRead> = (async (): Promise<HookIdRead> => {
+  try {
+    const mod = (await import('../.claude-plugin/plugin.json')) as { default?: { version?: unknown }; version?: unknown };
+    const version = mod.default?.version ?? mod.version;
+    if (typeof version !== 'string' || !/^\d+\.\d+\.\d+/.test(version)) throw new Error(`plugin.json version unusable: ${String(version)}`);
+    return { id: `fast-jev-compaction@${version}/forced-handoff-floor` };
+  } catch (error) {
+    return { id: HOOK_ID_FALLBACK, fallbackWhy: error instanceof Error ? error.message : String(error) };
+  }
+})();
 type EnvHost = { env: { get(name: string): Promise<string | undefined> } };
 async function autoCompactFlag($: EnvHost): Promise<'1' | 'unset' | 'other' | 'unreadable'> {
   try {
@@ -729,7 +744,9 @@ async function loadedReceipt($: LogHost, loadedSessions: Set<string>): Promise<v
   if (!sid || loadedSessions.has(sid)) return;
   loadedSessions.add(sid);
   const flag = await autoCompactFlag($);
-  await appendLog($, `[${sid.slice(0, 8)}] module-loaded hook=${HOOK_ID}; session=${sid}; DISABLE_AUTO_COMPACT=${flag}`);
+  const hookRead = await HOOK_ID_READ;
+  await appendLog($, `[${sid.slice(0, 8)}] module-loaded hook=${hookRead.id}; session=${sid}; DISABLE_AUTO_COMPACT=${flag}`);
+  if (hookRead.fallbackWhy) await appendLog($, `[${sid.slice(0, 8)}] hook-id-fallback: plugin.json not read (${hookRead.fallbackWhy}); hook id is the literal ${HOOK_ID_FALLBACK}`);
 }
 
 type RatioMissState = {
@@ -780,6 +797,7 @@ async function ratioMiss(
   if (!forceNotices.has(sid)) {
     forceNotices.add(sid);
     const flag = await autoCompactFlag($);
+    const HOOK_ID = (await HOOK_ID_READ).id;
     await notify($, `prune skipped (${reason}); context left as it is, built-in summary not requested; ${forced ? 'written handoff forced' : 'forced handoff could not be queued, context retained'}${fitNote}; hook=${HOOK_ID}; DISABLE_AUTO_COMPACT=${flag}`);
   }
   return { skip: `Jev ${reason}; context left as it is, built-in summary not requested; written handoff required` };
