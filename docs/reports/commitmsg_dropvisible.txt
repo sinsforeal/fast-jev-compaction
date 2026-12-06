@@ -1,0 +1,4 @@
+0.5.30: remove the 10 minute reply hold; the handoff and standing clear go at once again
+
+The User 11-24 14:59: "Remove the 10 minute hand over limit."
+Deletes the plugin option, the hold function and its stale-file refresh, the standing clear's gate, the transcript tail reader, their tests and doc lines.
