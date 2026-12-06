@@ -1,0 +1,5 @@
+0.5.31: one Windows check that works in the plugin host (tk-2a7dt9)
+
+hooks/platform.ts detectWindows: process.platform win32, drive or UNC path hint, env OS=Windows_NT, env SystemRoot. onWindows() removed from handoff, color-carry, console-clear, standing, fast-jev.
+handoff: moveArgv and deleteArgv (cmd move and del on Windows). color-carry: small transcripts read in JS, big ones through findstr or grep. console clear: always wired, refuses itself off Windows.
+New tests/onwindows.test.ts, color-carry and forced-handoff additions. Version bump, CHANGELOG, notebook.
