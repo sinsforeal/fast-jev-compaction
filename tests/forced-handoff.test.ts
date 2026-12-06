@@ -317,6 +317,106 @@ describe('registered forced handoff floor', () => {
     });
   });
 
+  // advisor 12-04 18:37, eve 17:19 (tk-d3d737): a session wrote its complete handover on its own before any order;
+  // it was not cleared, the order fired, and the older file was refused "older than the order". 0.5.35.
+  describe('0.5.35 a complete handover the session wrote on its own', () => {
+    const resumes = (h: ReturnType<typeof harness>) =>
+      h.$.prompt.submit.mock.calls.filter(([input]: [{ text: string }]) => input.text.startsWith('HANDOFF RESUME')).length;
+
+    it('own complete file without an order clears at the next Stop and resumes from it', async () => {
+      const h = harness('unset');
+      await h.turn(); await h.flush();                            // the session is running
+      expect(h.$.command.run).not.toHaveBeenCalled();
+      h.advance(60_000); h.put(h.latest, h.good);                 // written by the session, no order out
+      await h.turn(); await h.flush();
+      expect(h.$.command.run).toHaveBeenCalledTimes(1);
+      expect(h.$.command.run).toHaveBeenCalledWith({ command: 'clear' });
+      expect(h.logs.some(line => line.includes(`handoff complete on its own (${h.latest}); clearing`))).toBe(true);
+      expect(h.$.prompt.submit.mock.calls.some(([input]: [{ text: string }]) => input.text.startsWith('HANDOFF NOW') || input.text.startsWith('HANDOFF SOON'))).toBe(false);
+      expect(resumes(h)).toBe(1);
+      expect(h.$.prompt.submit.mock.calls.at(-1)[0].text).toContain(`read ${h.latest}`);
+      expect(JSON.parse(h.files.get(`${h.root}/resumed.json`)!)).toMatchObject({ by: 'plugin', file: h.latest });
+      expect(h.core).not.toHaveBeenCalled();
+    });
+
+    it('the file the session resumed from never clears again; a file from before the last resume never clears', async () => {
+      const h = harness('unset');
+      await h.turn(); await h.flush();
+      h.advance(60_000); h.put(h.latest, h.good);
+      await h.turn(); await h.flush();
+      expect(h.$.command.run).toHaveBeenCalledTimes(1);           // cleared; same session id, latest.md stays
+      const writtenBefore = h.getNow() - 1;
+      for (let i = 0; i < 4; i++) { h.advance(30_000); await h.turn(); await h.flush(); }
+      h.put(h.latest, h.good, writtenBefore);                      // touched, but dated before the resume
+      for (let i = 0; i < 3; i++) { h.advance(30_000); await h.turn(); await h.flush(); }
+      expect(h.$.command.run).toHaveBeenCalledTimes(1);
+      expect(resumes(h)).toBe(1);
+      h.advance(60_000); h.put(h.latest, h.good);                  // a new handover after the resume
+      await h.turn(); await h.flush();
+      expect(h.$.command.run).toHaveBeenCalledTimes(2);
+    });
+
+    it('a file that predates the session never clears, not even at its first Stop', async () => {
+      const h = harness('unset');
+      h.put(h.latest, h.good, 1);
+      for (let i = 0; i < 3; i++) { h.advance(30_000); await h.turn(); await h.flush(); }
+      expect(h.$.command.run).not.toHaveBeenCalled();
+      expect(h.logs.some(line => line.includes('on its own'))).toBe(false);
+    });
+
+    it.each([
+      ['incomplete', (sid: string) => `# Handoff for session ${sid}\nbody, still writing\n`],
+      ['another session', () => '# Handoff for session someone-else\nbody\nCOMPLETE\n'],
+      ['empty', () => ''],
+    ] as const)('%s file never clears', async (_name, body) => {
+      const h = harness('unset');
+      await h.turn(); await h.flush();
+      h.advance(60_000); h.put(h.latest, body(h.sid));
+      for (let i = 0; i < 4; i++) { h.advance(30_000); await h.turn(); await h.flush(); }
+      expect(h.$.command.run).not.toHaveBeenCalled();
+      expect(resumes(h)).toBe(0);
+    });
+
+    it('missing file: nothing happens', async () => {
+      const h = harness('unset');
+      for (let i = 0; i < 3; i++) { h.advance(30_000); await h.turn(); await h.flush(); }
+      expect(h.$.command.run).not.toHaveBeenCalled();
+      expect(h.$.prompt.submit).not.toHaveBeenCalled();
+    });
+
+    it('a compaction request alone never clears on an own file', async () => {
+      const h = harness('unset'); h.setRows(ratioRows(2500));
+      await h.turn(); await h.flush();
+      h.advance(60_000); h.put(h.latest, h.good);
+      await h.cut(); await h.flush();
+      expect(h.$.command.run).not.toHaveBeenCalled();
+    });
+
+    it('with an order out, a file written after the session start but before the order is accepted', async () => {
+      const h = harness('unset');
+      await h.turn(); await h.flush();
+      h.advance(60_000); h.put(h.latest, h.good);                  // own handover, then the ratio miss orders NOW
+      h.advance(1_000); await force(h);
+      await h.turn(); await h.flush();
+      expect(h.logs.some(line => line.includes('older than the order'))).toBe(false);
+      expect(h.$.command.run).toHaveBeenCalledTimes(1);
+      expect(resumes(h)).toBe(1);
+    });
+
+    it('with an order out, a file from before the last resume is still refused "older than the order"', async () => {
+      const h = harness('unset');
+      await force(h); h.put(h.latest, h.good);
+      await h.turn(); await h.flush();
+      expect(h.$.command.run).toHaveBeenCalledTimes(1);           // first cycle: cleared and resumed, id unchanged
+      h.advance(60_000); await force(h);                           // a new order in the resumed session
+      await h.turn(); await h.flush();                             // the turn that asked does not repeat
+      h.advance(60_000); await h.turn(); await h.flush();          // the repeat names the refusal
+      expect(h.$.command.run).toHaveBeenCalledTimes(1);
+      expect(h.logs.some(line => line.includes('older than the order'))).toBe(true);
+      expect(h.$.prompt.submit.mock.calls.at(-1)[0].text).toContain('so it does not count');
+    });
+  });
+
   it.each(['missing', 'throws'] as const)('clear capability %s fails closed', async mode => {
     const h = harness('unset'); await force(h); h.put(h.latest, h.good);
     if (mode === 'missing') h.$.command.list.mockResolvedValue([]);

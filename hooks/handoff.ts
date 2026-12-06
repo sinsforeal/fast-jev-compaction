@@ -108,6 +108,47 @@ export const pendingOrders = new Map<string, string>();
 export const deliveredOrders = new Map<string, string>();
 
 export const stateKey = (sessionId: string): string => `handoff:${sessionId}`;
+/**
+ * 0.5.35: `handoff-session:<sid>` { startedAt }: when the handoff machine first saw this session, moved to the
+ * clear time by each plugin clear (the resume). A handover written after it is this session's own. Kept apart
+ * from the order record, which a clear deletes and which exists only while a cycle is out.
+ */
+export const sessionKey = (sessionId: string): string => `handoff-session:${sessionId}`;
+export type SessionRecord = { startedAt: number };
+/** One "own handover but no clear command" log line per session. */
+const ownBlockedLogged = new Set<string>();
+
+/** The session's start (first sight or last plugin clear). Records `now` on first sight; `fresh` says so. Undefined when the store fails. */
+export async function sessionStart(host: Pick<HandoffHost, 'store' | 'clock'>, sessionId: string): Promise<{ startedAt: number; fresh: boolean } | undefined> {
+  try {
+    const raw = await host.store.get(sessionKey(sessionId)) as Partial<SessionRecord> | undefined;
+    if (raw && typeof raw === 'object' && typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt)) return { startedAt: raw.startedAt, fresh: false };
+    const startedAt = await host.clock.now();
+    await host.store.set(sessionKey(sessionId), { startedAt } satisfies SessionRecord);
+    return { startedAt, fresh: true };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 0.5.35: after a plugin clear the session (same or new id) starts again: older handovers are not its own. */
+async function markResumed(host: Pick<HandoffHost, 'store' | 'clock'>, ids: readonly string[]): Promise<void> {
+  try {
+    const startedAt = await host.clock.now();
+    for (const id of ids) await host.store.set(sessionKey(id), { startedAt } satisfies SessionRecord);
+  } catch { /* the order record is deleted anyway; a stale start only narrows what counts */ }
+}
+
+/**
+ * 0.5.35: with an order out, a file counts when written after the order that opened the cycle OR after the
+ * session's last clear/resume, whichever is earlier. eve and advisor (12-04) wrote a complete handover on their
+ * own before the order and were refused "older than the order". A file from before the last resume still is.
+ */
+export function acceptAfter(state: Pick<HandoffState, 'orderAt' | 'firstOrderAt'>, startedAt: number | undefined): number | undefined {
+  const order = fileMustBeAfter(state);
+  if (order === undefined) return startedAt;
+  return startedAt !== undefined && startedAt < order ? startedAt : order;
+}
 
 /** A relative path joins the session working directory; an absolute path, or no cwd, stays as given. */
 export function resolveAgainstCwd(cwd: string | undefined, path: string): string {
@@ -466,6 +507,8 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     return first;
   };
   const state = await load(host, sessionId);
+  // 0.5.35: the session's start (first sight, or the last plugin clear): its own handover must be newer.
+  const start = await sessionStart(host, sessionId);
   if (ctx.forceReason !== undefined && state.forceReason === undefined) {
     state.forceReason = ctx.forceReason;
     await save(host, sessionId, state);
@@ -549,101 +592,120 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     state.clearFailures = 0;
     await save(host, sessionId, state);
   }
-  // 1. An order is out: is the file complete and newer than it?
-  if (!ctx.requestOnly && state.orderAt !== undefined && !state.clearBlocked && state.clearFailures < MAX_CLEAR_FAILURES) {
-    const check = await checkAny(fileMustBeAfter(state)!);
-    if (check.ok) {
-      const canClear = await clearAvailable(host);
-      // Another completion can schedule a clear while capability lookup is awaiting.
-      if (pendingClears.has(sessionId)) return;
-      if (!canClear) {
-        state.clearBlocked = true;
-        await save(host, sessionId, state);
-        await log('handoff complete but the host lists no runnable "clear" command; session left as it is (live check owed)');
-        await clearOrderMarker(host, dir, sessionId, log);
+  /**
+   * Schedules the detached clear and resume from the checked file. `after` is the time the file must beat at each
+   * revalidation; `own` = no order is out (0.5.35), the session wrote its complete handover by itself.
+   */
+  const startClear = async (after: number, own: boolean): Promise<void> => {
+    const canClear = await clearAvailable(host);
+    // Another completion can schedule a clear while capability lookup is awaiting.
+    if (pendingClears.has(sessionId)) return;
+    if (!canClear) {
+      if (own) {
+        if (!ownBlockedLogged.has(sessionId)) {
+          ownBlockedLogged.add(sessionId);
+          await log(`handoff complete on its own (${latest}) but the host lists no runnable "clear" command; session left as it is`);
+        }
         return;
       }
-      pendingClears.add(sessionId);
-      detach(async () => {
+      state.clearBlocked = true;
+      await save(host, sessionId, state);
+      await log('handoff complete but the host lists no runnable "clear" command; session left as it is (live check owed)');
+      await clearOrderMarker(host, dir, sessionId, log);
+      return;
+    }
+    pendingClears.add(sessionId);
+    detach(async () => {
+      try {
+        await pause(host);
+        if (await host.session.id() !== sessionId) return;
+        // The file may have changed since the hook queued this work. Revalidate
+        // after the detached delay; a stale/incomplete/missing file never clears.
+        const fresh = await checkAny(after);
+        if (!fresh.ok) {
+          await log(`handoff changed before clear (${fresh.reason}); context retained`);
+          return;
+        }
+        // resumed.json first: the SessionStart hook skips a file this names.
+        await host.fs.write(sessionFile(activeDir, sessionId, 'resumed.json'), JSON.stringify({
+          by: 'plugin', file: latest, mtime: fresh.mtimeMs, at: new Date().toISOString(),
+        }));
+        if (await host.session.id() !== sessionId) return;
+        await log(own
+          ? `handoff complete on its own (${latest}); clearing the session and resuming from the file`
+          : `handoff complete (${latest}); clearing the session and resuming from the file`);
+        if (await host.session.id() !== sessionId) return;
+        // Marker writes and logs await host calls too. Nothing may clear a file
+        // replaced during those awaits, or resume from a marker for another version.
+        const final = await checkAny(after);
+        if (!final.ok || final.mtimeMs !== fresh.mtimeMs || final.size !== fresh.size) {
+          await log(`handoff changed immediately before clear (${final.ok ? 'file replaced' : final.reason}); context retained`);
+          return;
+        }
+        if (await host.session.id() !== sessionId) return;
+        // 0.5.9: the clear drops the `/color` record with the old transcript; read it first.
+        // 0.5.13: walk the chain of previous sessions, then the color.json cache.
+        let color: AgentColorRecord | undefined;
+        let consoleCleared = false;
         try {
-          await pause(host);
-          if (await host.session.id() !== sessionId) return;
-          // The file may have changed since the hook queued this work. Revalidate
-          // after the detached delay; a stale/incomplete/missing file never clears.
-          const fresh = await checkAny(fileMustBeAfter(state)!);
-          if (!fresh.ok) {
-            await log(`handoff changed before clear (${fresh.reason}); context retained`);
-            return;
-          }
-          // resumed.json first: the SessionStart hook skips a file this names.
-          await host.fs.write(sessionFile(activeDir, sessionId, 'resumed.json'), JSON.stringify({
-            by: 'plugin', file: latest, mtime: fresh.mtimeMs, at: new Date().toISOString(),
-          }));
-          if (await host.session.id() !== sessionId) return;
-          await log(`handoff complete (${latest}); clearing the session and resuming from the file`);
-          if (await host.session.id() !== sessionId) return;
-          // Marker writes and logs await host calls too. Nothing may clear a file
-          // replaced during those awaits, or resume from a marker for another version.
-          const final = await checkAny(fileMustBeAfter(state)!);
-          if (!final.ok || final.mtimeMs !== fresh.mtimeMs || final.size !== fresh.size) {
-            await log(`handoff changed immediately before clear (${final.ok ? 'file replaced' : final.reason}); context retained`);
-            return;
-          }
-          if (await host.session.id() !== sessionId) return;
-          // 0.5.9: the clear drops the `/color` record with the old transcript; read it first.
-          // 0.5.13: walk the chain of previous sessions, then the color.json cache.
-          let color: AgentColorRecord | undefined;
-          let consoleCleared = false;
-          try {
-            const pathFor = ctx.transcriptPathFor;
-            if (pathFor) color = await resolveColor(host, dir, sessionId, pathFor, log);
-          } catch { await log('handoff: could not read the session color from the transcript; carrying on without it'); }
-          try {
-            await host.command.run({ command: 'clear' });
-          } catch (error) {
-            const reason = String((error as { message?: unknown } | undefined)?.message ?? error).replace(/\s+/g, ' ').slice(0, 200);
-            // 0.5.17: the host refuses a plugin command after a stop until a person types. Type /clear into the console.
-            let fallbackNote = '';
-            if (ctx.consoleClear && isStoppedRefusal(reason)) {
-              const typed = await ctx.consoleClear({ sessionId, dir });
-              if (typed.ok) {
-                if (await waitForNewId(host, sessionId)) {
-                  consoleCleared = true;
-                  await log(`handoff clear via console fallback (pid ${typed.pid})`);
-                } else {
-                  fallbackNote = `; console fallback typed /clear (pid ${typed.pid}) but the session id did not change within ${CONSOLE_CONFIRM_MS / 1000} s`;
-                }
+          const pathFor = ctx.transcriptPathFor;
+          if (pathFor) color = await resolveColor(host, dir, sessionId, pathFor, log);
+        } catch { await log('handoff: could not read the session color from the transcript; carrying on without it'); }
+        try {
+          await host.command.run({ command: 'clear' });
+        } catch (error) {
+          const reason = String((error as { message?: unknown } | undefined)?.message ?? error).replace(/\s+/g, ' ').slice(0, 200);
+          // 0.5.17: the host refuses a plugin command after a stop until a person types. Type /clear into the console.
+          let fallbackNote = '';
+          if (ctx.consoleClear && isStoppedRefusal(reason)) {
+            const typed = await ctx.consoleClear({ sessionId, dir });
+            if (typed.ok) {
+              if (await waitForNewId(host, sessionId)) {
+                consoleCleared = true;
+                await log(`handoff clear via console fallback (pid ${typed.pid})`);
               } else {
-                fallbackNote = `; console fallback: ${typed.error}`;
+                fallbackNote = `; console fallback typed /clear (pid ${typed.pid}) but the session id did not change within ${CONSOLE_CONFIRM_MS / 1000} s`;
               }
-            }
-            if (!consoleCleared) {
-              const again = await load(host, sessionId);
-              again.clearFailures += 1;
-              again.lastClearFailAt = await host.clock.now();
-              await save(host, sessionId, again);
-              await log(`handoff clear failed (attempt ${again.clearFailures} of ${MAX_CLEAR_FAILURES}): ${reason}${fallbackNote}; ${again.clearFailures < MAX_CLEAR_FAILURES ? 'will retry on the next turn' : 'context retained, retrying after a 10 minute cooldown'}`);
-              // The order marker stays: the clear is still pending.
-              return;
+            } else {
+              fallbackNote = `; console fallback: ${typed.error}`;
             }
           }
-          const newId = await followSessionId(host, activeDir, sessionId, latest, log, ctx.onIdChanged);
-          await clearOrderMarker(host, dir, sessionId, log);
-          if (newId && newId !== sessionId) await clearOrderMarker(host, dir, newId, log);
-          if (color) {
-            let target: string | undefined;
-            try { target = newId ? await ctx.transcriptPathFor?.(newId) : undefined; } catch { target = undefined; }
-            await carryColor(host, color, newId ?? sessionId, target, log);
+          if (!consoleCleared) {
+            const again = await load(host, sessionId);
+            again.clearFailures += 1;
+            again.lastClearFailAt = await host.clock.now();
+            await save(host, sessionId, again);
+            await log(`handoff clear failed (attempt ${again.clearFailures} of ${MAX_CLEAR_FAILURES}): ${reason}${fallbackNote}; ${again.clearFailures < MAX_CLEAR_FAILURES ? 'will retry on the next turn' : 'context retained, retrying after a 10 minute cooldown'}`);
+            // The order marker stays: the clear is still pending.
+            return;
           }
-          await log('handoff cleared the session; submitting the resume order');
-          try {
-            await host.prompt.submit({ text: resumeOrder(latest, config) });
-          } catch {
-            await log('handoff resume submit failed after the clear');
-          }
-          await host.store.delete(stateKey(sessionId));
-        } finally { pendingClears.delete(sessionId); }
-      });
+        }
+        const newId = await followSessionId(host, activeDir, sessionId, latest, log, ctx.onIdChanged);
+        await markResumed(host, newId && newId !== sessionId ? [sessionId, newId] : [sessionId]);
+        await clearOrderMarker(host, dir, sessionId, log);
+        if (newId && newId !== sessionId) await clearOrderMarker(host, dir, newId, log);
+        if (color) {
+          let target: string | undefined;
+          try { target = newId ? await ctx.transcriptPathFor?.(newId) : undefined; } catch { target = undefined; }
+          await carryColor(host, color, newId ?? sessionId, target, log);
+        }
+        await log('handoff cleared the session; submitting the resume order');
+        try {
+          await host.prompt.submit({ text: resumeOrder(latest, config) });
+        } catch {
+          await log('handoff resume submit failed after the clear');
+        }
+        await host.store.delete(stateKey(sessionId));
+      } finally { pendingClears.delete(sessionId); }
+    });
+  };
+
+  // 1. An order is out: is the file complete and newer than the order or the session's last resume?
+  if (!ctx.requestOnly && state.orderAt !== undefined && !state.clearBlocked && state.clearFailures < MAX_CLEAR_FAILURES) {
+    const after = acceptAfter(state, start?.startedAt)!;
+    const check = await checkAny(after);
+    if (check.ok) {
+      await startClear(after, false);
       return;
     }
     // 2. Outstanding forced order, file not complete: repeat once per turn, capped.
@@ -680,6 +742,17 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     if (state.gaveUp) return;
   }
   if (state.gaveUp || state.clearBlocked) return;
+
+  // 0.5.35: no order out, but the session wrote its complete handover on its own during this session (after its
+  // first sight or last clear/resume): take it as the handoff. Never on first sight, a compaction request, an
+  // incomplete, missing or other-session file, or one from before the last resume.
+  if (!ctx.requestOnly && state.orderAt === undefined && start && !start.fresh && state.clearFailures < MAX_CLEAR_FAILURES) {
+    const own = await checkAny(start.startedAt);
+    if (own.ok) {
+      await startClear(start.startedAt, true);
+      return;
+    }
+  }
 
   // 3. A ratio failure is a real reason, not a fabricated 300k token count.
   const thresholdForce = ctx.thresholdsEnabled !== false && visible !== undefined && visible >= config.handoffForceAt;
