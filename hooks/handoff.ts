@@ -308,7 +308,7 @@ export function nowOrder(visible: number | undefined, config: HandoffConfig, lat
 }
 
 export function resumeOrder(latest: string, config: HandoffConfig): string {
-  return `HANDOFF RESUME: read ${latest} and follow ${config.handoffSkillPath ?? 'the handoff skill'} section Resume; verify every SHA and queue row against git before acting.`;
+  return `HANDOFF RESUME: read ${latest} and follow ${config.handoffSkillPath ?? 'the handoff skill'} section Resume.`;
 }
 
 /** A failing check carries the file's mtime when the file could be stat'ed: it shows the session is still writing it. */

@@ -1,0 +1,15 @@
+{
+  "tk": "tk-6c2xcs",
+  "asked": "Drop the \"; verify every SHA and queue row against git before acting\" part so it ends after \"section Resume.\"; update tests/hybrid.test.ts:393; bump patch version to 0.5.39; run hybrid.test.ts; commit, push fix/resume-text; do not merge or install.",
+  "done": [
+    {"what": "hooks/handoff.ts:311 template cut, tests/hybrid.test.ts:393 expectation updated", "check": "vitest run tests/hybrid.test.ts: 30 passed; full suite 457 passed"},
+    {"what": "version 0.5.39 in plugin.json, marketplace.json, package.json, HOOK_ID literal in hooks/fast-jev.ts, CHANGELOG entry", "check": "git grep 0.5.39 shows the four release files"}
+  ],
+  "not_done": [],
+  "unchecked": [],
+  "further": [
+    {"what": "Install via tools/jev_install.py and confirm a live HANDOFF RESUME submit carries the short text", "buys": "proof the loaded plugin, not just the tests, emits the cut line"}
+  ],
+  "meets_request": true,
+  "effort": {"context_peak_tokens": 25000, "tool_calls": 12, "wall_minutes": 4, "model": "Sonnet 5.5"}
+}

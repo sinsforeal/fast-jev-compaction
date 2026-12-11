@@ -390,7 +390,7 @@ describe('handoff state machine', () => {
     const resumed = JSON.parse(t.files.get(`${DIR}/${SID}/resumed.json`)!);
     expect(resumed).toMatchObject({ by: 'plugin', file: LATEST });
     expect(typeof resumed.mtime).toBe('number');
-    expect(t.submits.at(-1)).toBe(`HANDOFF RESUME: read ${LATEST} and follow docs/HANDOFF_SKILL.md section Resume; verify every SHA and queue row against git before acting.`);
+    expect(t.submits.at(-1)).toBe(`HANDOFF RESUME: read ${LATEST} and follow docs/HANDOFF_SKILL.md section Resume.`);
     expect(JSON.parse(t.files.get(`${DIR}/current_session.json`)!)).toMatchObject({ id: 'new-session-id', previous_id: SID });
     expect(t.files.get(`${DIR}/new-session-id/latest.md`)).toBe(good);
     expect(t.logs.join('\n')).toContain('session id CHANGED');

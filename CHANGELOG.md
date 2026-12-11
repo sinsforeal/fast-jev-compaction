@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.39 - 2026-12-11
+
+- Change: the HANDOFF RESUME line now ends after `section Resume.`; the `; verify every SHA and queue row against git before acting` clause is dropped (`hooks/handoff.ts`, pinned in `tests/hybrid.test.ts`).
+- Release files bumped to 0.5.39 (plugin.json, marketplace.json, package.json, HOOK_ID literal).
+
 ## 0.5.38 - 2026-12-05
 
 - Fix: HANDOFF NOW goes out a task's room before the limit, not at the limit. New option `orderRoomTokens` (default 20000; also `orderRoomTokens` in `<handoffDir>/window.json`, non-negative, 0 = the old behaviour). The NOW line is `handoffForceAt - orderRoomTokens`; eve's session b591a421 sat at 248k of 250k, refused new work (room under its smallest task) and got no order until 250,160. The order text says `context is N tokens (order line L = limit F minus room R)`. The SOON order is unchanged. The context figure is the engine's `context.tokens` (the last response's whole input side); the host exposes no larger one.
