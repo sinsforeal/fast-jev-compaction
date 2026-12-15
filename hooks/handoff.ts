@@ -473,6 +473,34 @@ async function followSessionId(
   }
 }
 
+/**
+ * tk-b5ccjw: why the peer fallback must not carry an order for `sessionId`, or undefined when it may. The peer send
+ * goes to the tree, so it is allowed only when `<treeRoot>/var/handoffs/current_session.json` records this session
+ * (field `session_id`; the plugin's own writer's `id` is read when `session_id` is absent) and the session has a
+ * console. A headless session, a missing or unreadable record, or another recorded session all block it.
+ */
+export async function peerRouteBlock(
+  host: Pick<HandoffHost, 'fs'>,
+  input: { sessionId: string; treeRoot?: string; dir: string; headless?: boolean },
+): Promise<string | undefined> {
+  if (input.headless) return 'the session is headless (no console), and the peer send goes to the tree\'s live session';
+  const tree = input.treeRoot ? normalizeRoot(input.treeRoot) : treeOfHandoffDir(input.dir);
+  if (!tree) return 'the session\'s tree root is unknown';
+  const sep = tree.includes('\\') && !tree.includes('/') ? '\\' : '/';
+  const path = `${tree.replace(/[\\/]+$/, '')}${sep}var${sep}handoffs${sep}current_session.json`;
+  let recorded: unknown;
+  try {
+    if (!(await host.fs.exists(path))) return `the tree has no recorded session (${path} missing)`;
+    const parsed = JSON.parse(await host.fs.read(path)) as { session_id?: unknown; id?: unknown } | null;
+    recorded = parsed && typeof parsed === 'object' ? (parsed.session_id ?? parsed.id) : undefined;
+  } catch {
+    return `the tree's recorded session is unreadable (${path})`;
+  }
+  if (typeof recorded !== 'string' || recorded === '') return `the tree's recorded session has no session_id (${path})`;
+  if (recorded !== input.sessionId) return `the tree's recorded session is ${recorded.slice(0, 8)}, not ${input.sessionId.slice(0, 8)}`;
+  return undefined;
+}
+
 /** A compaction may request NOW immediately. Only later, non-aborted turn completions may clear. */
 export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'host'>): Promise<void> {
   const { sessionId, visible, config, log, detach } = ctx;
@@ -555,6 +583,16 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
       }],
       ['peer', async () => {
         if (!ctx.peerSend) return { ok: false, error: 'not wired' };
+        /**
+         * tk-b5ccjw: the peer channel is addressed to the tree, not the session, so it wakes whatever session the
+         * tree has live. It may carry the order only when the tree's recorded session is this one and the session
+         * has a console; otherwise the order went to another session (ee82c1e5 -> 795b0f5c, tk-n281u9).
+         */
+        const block = await peerRouteBlock(host, { sessionId, treeRoot: ctx.treeRoot, dir, headless: !ctx.consoleType });
+        if (block) {
+          await log(`handoff order peer route DROPPED for session ${sessionId.slice(0, 8)}: ${block}; no peer send`);
+          return { ok: false, error: `peer send skipped: ${block}` };
+        }
         return ctx.peerSend({ dir, cwd: ctx.treeRoot ?? dir, text });
       }],
     ];
