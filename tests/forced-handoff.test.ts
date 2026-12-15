@@ -678,7 +678,9 @@ describe('0.5.33 a dropped order submit falls through to delivery', () => {
   const STOPPED = 'the session was stopped and nobody has sent input since';
   const idle = ['x', '\u2500'.repeat(40), '\u276f', '\u2500'.repeat(40), '  status'];
   const busy = ['x', 'working... esc to interrupt', '\u2500'.repeat(40), '\u276f', '\u2500'.repeat(40)];
-  type Opts = { submit?: 'ok' | 'drop' | 'throw'; console?: 'ok' | 'busy' | 'nothing'; peer?: 'ok' | 'fail' | 'nothing' };
+  type Opts = { submit?: 'ok' | 'drop' | 'throw'; console?: 'ok' | 'busy' | 'nothing'; peer?: 'ok' | 'fail' | 'nothing';
+    /** 0.5.40: whose id F:/h/current_session.json records (default: this session, the tree's live one); 'none' = no file. */
+    record?: 'self' | 'other' | 'none' };
   /** The harness with a scripted submit, console helper (powershell) and peer helper (python); the move/del commands still work. */
   function scripted(opts: Opts) {
     const h = harness('unset');
@@ -699,6 +701,7 @@ describe('0.5.33 a dropped order submit falls through to delivery', () => {
       }
       return base(argv, init);
     });
+    if ((opts.record ?? 'self') !== 'none') h.put('F:/h/current_session.json', JSON.stringify({ id: opts.record === 'other' ? 'live-session-795b0f5c' : h.sid, previous_id: 'older', at: 'x' }));
     if (opts.submit === 'drop') h.$.prompt.submit.mockResolvedValue({ drop: STOPPED });
     if (opts.submit === 'throw') h.$.prompt.submit.mockRejectedValue(new Error('host refused the submit'));
     const typed = () => calls.filter(c => c.argv[0] === 'powershell' && c.argv.at(-1) === 'type');
@@ -768,6 +771,22 @@ describe('0.5.33 a dropped order submit falls through to delivery', () => {
     const line = s.h.logs.find(l => l.includes('handoff order submit DROPPED'))!;
     expect(line).toContain('console route: console helper (read) returned nothing');
     expect(line).toContain('peer route: peer helper returned nothing (exit 1)');
+  });
+
+  it('0.5.40 the tree records another live session: the peer send is not made, the drop is logged', async () => {
+    const s = scripted({ submit: 'drop', console: 'nothing', peer: 'ok', record: 'other' });
+    await force(s.h);
+    expect(s.peer()).toHaveLength(0);
+    const line = s.h.logs.find(l => l.includes('handoff order submit DROPPED'))!;
+    expect(line).toContain("peer send skipped: the tree's live session is live-ses");
+    expect(s.h.logs.some(l => l.includes('DELIVERED'))).toBe(false);
+  });
+
+  it('0.5.40 no current_session.json: the peer send is not made', async () => {
+    const s = scripted({ submit: 'drop', console: 'nothing', peer: 'ok', record: 'none' });
+    await force(s.h);
+    expect(s.peer()).toHaveLength(0);
+    expect(s.h.logs.find(l => l.includes('handoff order submit DROPPED'))).toContain('no current_session.json records');
   });
 
   it('the order marker guards the fallback: a cleared order is not delivered by the next route', async () => {

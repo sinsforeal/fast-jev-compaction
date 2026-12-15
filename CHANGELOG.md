@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.40 - 2026-12-14
+
+- Fix: the peer-channel fallback for a dropped HANDOFF order is sent only when `current_session.json` (tree `var/handoffs`, then the handoff dir) records this session's id. A headless or API-lane session is never the tree's recorded one, so its order was reaching the tree's live session (tk-b5ccjw, tk-n281u9). Now it is dropped, and the `DROPPED` log line names the reason ("the tree's live session is X, this order is for Y", or "no current_session.json records ..."). The console route is unchanged (`hooks/handoff.ts`, tests in `tests/forced-handoff.test.ts`).
+- Release files bumped to 0.5.40 (plugin.json, marketplace.json, package.json, HOOK_ID literal).
+
 ## 0.5.39 - 2026-12-11
 
 - Change: the HANDOFF RESUME line now ends after `section Resume.`; the `; verify every SHA and queue row against git before acting` clause is dropped (`hooks/handoff.ts`, pinned in `tests/hybrid.test.ts`).

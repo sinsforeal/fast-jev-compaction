@@ -442,6 +442,23 @@ export async function handoffBlocking(host: Pick<HandoffHost, 'store'>, sessionI
 }
 
 /**
+ * 0.5.40: the session id `<dir>/current_session.json` records (field `id`, or `session_id`), from the first dir that
+ * has a readable record; undefined when none does. Never throws.
+ */
+async function recordedSessionId(host: HandoffHost, dirs: string[]): Promise<string | undefined> {
+  for (const d of dirs) {
+    try {
+      const file = `${d.replace(/[\\/]+$/, '')}${d.includes('\\') && !d.includes('/') ? '\\' : '/'}current_session.json`;
+      if (!await host.fs.exists(file)) continue;
+      const rec = JSON.parse(await host.fs.read(file)) as { id?: unknown; session_id?: unknown };
+      const id = typeof rec.id === 'string' ? rec.id : typeof rec.session_id === 'string' ? rec.session_id : undefined;
+      if (id) return id;
+    } catch { /* an unreadable record is no record */ }
+  }
+  return undefined;
+}
+
+/**
  * After the clear: read the session id again. Unchanged, nothing moves. Changed, copy
  * latest.md and resumed.json under the new id. Either way write
  * `<handoffDir>/current_session.json` { id, previous_id, at } for the launcher pin and
@@ -555,6 +572,15 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
       }],
       ['peer', async () => {
         if (!ctx.peerSend) return { ok: false, error: 'not wired' };
+        // 0.5.40: the peer channel is addressed to the tree, and the tree's live session takes the text. Send only
+        // when the tree's recorded session is this one; a headless/API-lane session (no console) is never the
+        // recorded one, so its order is dropped here with a logged reason instead of landing in another session.
+        const recorded = await recordedSessionId(host, ctx.treeRoot ? [`${normalizeRoot(ctx.treeRoot)}/var/handoffs`, dir] : [dir]);
+        if (recorded !== sessionId) {
+          return { ok: false, error: recorded === undefined
+            ? 'peer send skipped: no current_session.json records this tree\'s live session, so the tree could hand the order to another session'
+            : `peer send skipped: the tree's live session is ${recorded.slice(0, 8)}, this order is for ${sessionId.slice(0, 8)}` };
+        }
         return ctx.peerSend({ dir, cwd: ctx.treeRoot ?? dir, text });
       }],
     ];
