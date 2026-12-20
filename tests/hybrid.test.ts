@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { register, resolveHookConfig, estimateSessionTokens, compactSession } from '../hooks/fast-jev.ts';
-import { handoffStep, checkLatest, type HandoffHost, type StepContext } from '../hooks/handoff.ts';
+import { handoffStep, checkLatest, recheckArmed, clearRecheckTimers, type HandoffHost, type StepContext } from '../hooks/handoff.ts';
 import { compact, fitTarget, messageChars, thresholdLadder, type JevAsker, type Message } from '../src/index.js';
 
 const m = (role: Message['role'], text: string, extra = {}): Message => ({ role, text, toolUses: [], ...extra });
@@ -346,7 +346,7 @@ describe('hook', () => {
 // ---- handoff state machine ---------------------------------------------------
 const DIR = 'F:/handoffs';
 const LATEST = `${DIR}/${SID}/latest.md`;
-function machine() {
+function machine(graceMs = 0) {
   const files = new Map<string, string>(); const mtimes = new Map<string, number>(); const store = new Map<string, unknown>();
   const submits: string[] = []; const runs: string[] = []; const logs: string[] = []; let now = 1000; let id = SID; let clearFails = false;
   const host: HandoffHost = {
@@ -361,7 +361,7 @@ function machine() {
   host.process = fakeProcess(files);
   const pending: Promise<void>[] = [];
   const step = async (visible: number) => {
-    const ctx: StepContext = { host, sessionId: SID, visible, repeatGraceMs: 0, log: async t => { logs.push(t); }, detach: w => { pending.push(w()); },
+    const ctx: StepContext = { host, sessionId: SID, visible, repeatGraceMs: graceMs, log: async t => { logs.push(t); }, detach: w => { pending.push(w()); },
       config: { handoffAt: 250000, handoffForceAt: 300000, handoffDir: DIR, handoffSkillPath: 'docs/HANDOFF_SKILL.md' } };
     await handoffStep(ctx.host, ctx); await Promise.all(pending.splice(0));
   };
@@ -371,6 +371,26 @@ function machine() {
 const good = `# Handoff for session ${SID}\nbody\nCOMPLETE\n`;
 
 describe('handoff state machine', () => {
+  it('0.5.41 the NOW order tells the session its header line with the real sid', async () => {
+    const t = machine(); await t.step(310000);
+    expect(t.submits.at(-1)).toContain(`with the first line: session: ${SID}, ending with the line COMPLETE`);
+  });
+  it('0.5.41 a refusal inside the repeat grace arms one re-check that runs with no further turn', async () => {
+    vi.useFakeTimers();
+    try {
+      const t = machine(300_000); await t.step(310000);
+      t.write(`# Handoff\nbody\nCOMPLETE\n`); // no header naming the session: refused
+      await t.step(310000); await t.step(310000);
+      expect(recheckArmed(SID)).toBe(true);
+      expect(t.runs).toEqual([]);
+      t.write(`session: ${SID}\nbody\nCOMPLETE\n`); // the session fixes the header, then goes idle
+      t.tick(300_000);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(t.runs).toEqual(['clear']);
+      expect(recheckArmed(SID)).toBe(false);
+    } finally { clearRecheckTimers(); vi.useRealTimers(); }
+  });
+
   it('soon once per 50k of growth, then force', async () => {
     const t = machine();
     await t.step(240000); expect(t.submits).toEqual([]);

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.41 - 2026-12-20
+
+- Fix: a handover refused inside the 5 min repeat grace arms one re-check at the end of the grace (one timer per session, cleared by the next step), so an idle session recovers without waiting for a turn end. Profit's `latest.md` lacked a line naming its session, and the handover stalled about 8 minutes (the User 12-20 17:30).
+- Change: the HANDOFF NOW text says `with the first line: session: <sid>` with the real session id.
+- Release files bumped to 0.5.41 (plugin.json, marketplace.json, package.json, HOOK_ID literal). Tests in `tests/hybrid.test.ts`.
+
 ## 0.5.40 - 2026-12-14
 
 - Fix: the peer-channel fallback for a dropped HANDOFF order is sent only when `current_session.json` (tree `var/handoffs`, then the handoff dir) records this session's id. A headless or API-lane session is never the tree's recorded one, so its order was reaching the tree's live session (tk-b5ccjw, tk-n281u9). Now it is dropped, and the `DROPPED` log line names the reason ("the tree's live session is X, this order is for Y", or "no current_session.json records ..."). The console route is unchanged (`hooks/handoff.ts`, tests in `tests/forced-handoff.test.ts`).

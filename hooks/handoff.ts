@@ -125,6 +125,12 @@ export const DETACH_DELAY_MS = 250;
 const pendingClears = new Set<string>();
 /** 0.5.29: one "no repeat yet" log line per session and order count. */
 const graceLogged = new Set<string>();
+/** 0.5.41: one re-check timer per session, armed when a refusal waits out the repeat grace; cleared by the next step. */
+type Timers = { setTimeout: (fn: () => void, ms: number) => { unref?: () => void }; clearTimeout: (t: unknown) => void };
+const timers = (): Timers => globalThis as unknown as Timers; // lib has no DOM/node timer types (see disk-log.ts)
+const recheckTimers = new Map<string, unknown>();
+export function clearRecheckTimers(): void { for (const t of recheckTimers.values()) timers().clearTimeout(t); recheckTimers.clear(); }
+export function recheckArmed(sessionId: string): boolean { return recheckTimers.has(sessionId); }
 /**
  * 0.5.14: the text of the SOON/NOW order that is out for a session and whose file is not complete yet.
  * `$.prompt.submit` can end without the order ever reaching the model (21687c6d, 2026-10-20: four orders,
@@ -299,11 +305,11 @@ export function refusalSentence(latest: string, refusal: OrderRefusal): string {
   }
 }
 
-export function nowOrder(visible: number | undefined, config: HandoffConfig, latest: string, reason?: string, refusal?: OrderRefusal): string {
+export function nowOrder(visible: number | undefined, config: HandoffConfig, latest: string, sessionId: string, reason?: string, refusal?: OrderRefusal): string {
   const cause = reason
     ? `${reason}; current context ${visible === undefined ? 'token count unavailable' : `is ${visible} tokens`} (token limit ${config.handoffForceAt} does not delay this order)`
     : `unprunable context is ${visible} tokens${config.orderRoomTokens ? ` (order line ${orderLine(config)} = limit ${config.handoffForceAt} minus room ${config.orderRoomTokens})` : ` (limit ${config.handoffForceAt})`}`;
-  const base = `HANDOFF NOW: ${cause}. Follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} ending with the line COMPLETE now, then end your turn; the session will be cleared and resumed by the plugin.`;
+  const base = `HANDOFF NOW: ${cause}. Follow ${config.handoffSkillPath ?? 'the handoff skill'} section Handoff and write ${latest} with the first line: session: ${sessionId}, ending with the line COMPLETE now, then end your turn; the session will be cleared and resumed by the plugin.`;
   return refusal ? `${base} ${refusalSentence(latest, refusal)}` : base;
 }
 
@@ -495,6 +501,8 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
   const { sessionId, visible, config, log, detach } = ctx;
   const dir = config.handoffDir;
   if (!dir) return;
+  const armed = recheckTimers.get(sessionId);
+  if (armed) { timers().clearTimeout(armed); recheckTimers.delete(sessionId); }
   const expected = sessionFile(dir, sessionId, 'latest.md');
   let latest = expected;
   let activeDir = dir;
@@ -764,6 +772,17 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
           graceLogged.add(key);
           await log(`handoff order outstanding (${check.reason}); no repeat before ${Math.round(grace / 60_000 * 10) / 10} min pass with no order and no write to the file`);
         }
+        // 0.5.41: an idle session ends no turn, so nothing would look again. Re-check once when the grace ends.
+        const wait = Math.max(1, lastSign + grace - at);
+        const timer = timers().setTimeout(() => {
+          recheckTimers.delete(sessionId);
+          detach(async () => {
+            await log(`handoff re-check after the ${Math.round(grace / 60_000 * 10) / 10} min grace (${check.reason})`);
+            await handoffStep(host, ctx);
+          });
+        }, wait);
+        timer.unref?.();
+        recheckTimers.set(sessionId, timer);
         return;
       }
       if (state.forcedOrders - 1 < MAX_FORCED_REPEATS) {
@@ -773,7 +792,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
         await log(`handoff order repeated (${state.forcedOrders - 1} of ${MAX_FORCED_REPEATS}); file not complete: ${check.reason}`);
         const marker = await writeOrderMarker(host, dir, sessionId, { order: 'now', tokens: visible, limit: config.handoffForceAt, attempt: state.forcedOrders, reason: state.forceReason, window: windowNote(config) });
         await log(`handoff order marker rewritten: ${marker} (now, attempt ${state.forcedOrders}, ${visible ?? 'unknown'}/${config.handoffForceAt}; window ${windowNote(config)})`);
-        queueOrder(nowOrder(visible, config, latest, state.forceReason, check.ok ? undefined : { reason: check.reason, mtimeMs: check.mtimeMs, orderAt: fileMustBeAfter(state), sessionId }));
+        queueOrder(nowOrder(visible, config, latest, sessionId, state.forceReason, check.ok ? undefined : { reason: check.reason, mtimeMs: check.mtimeMs, orderAt: fileMustBeAfter(state), sessionId }));
       } else {
         state.gaveUp = true;
         await save(host, sessionId, state);
@@ -808,7 +827,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
       const marker = await writeOrderMarker(host, dir, sessionId, { order: 'now', tokens: visible, limit: config.handoffForceAt, attempt: state.forcedOrders, reason: state.forceReason, window: windowNote(config) });
       const cause = state.forceReason ? `forced by ${state.forceReason}; actual context tokens ${visible ?? 'unavailable'}` : `at ~${visible} tokens (order line ${orderLine(config)} = limit ${config.handoffForceAt} minus room ${config.orderRoomTokens ?? 0})`;
       await log(`handoff order NOW ${cause}; window ${windowNote(config)}; marker ${marker} (order now); expecting ${latest}`);
-      queueOrder(nowOrder(visible, config, latest, state.forceReason));
+      queueOrder(nowOrder(visible, config, latest, sessionId, state.forceReason));
     }
     return;
   }
