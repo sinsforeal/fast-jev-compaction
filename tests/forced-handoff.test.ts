@@ -115,6 +115,31 @@ async function force(h: ReturnType<typeof harness>) {
   expect(h.core).not.toHaveBeenCalled();
 }
 
+describe('order inside a running turn', () => {
+  // trading 00d0725f, 12-22, one turn 07:20-08:31: the context at its real tool results, window 250k/250k.
+  it('puts NOW on the first tool result past the order line, once, and clears only at the turn end', async () => {
+    const h = harness('1', { handoffAt: 250_000, handoffForceAt: 250_000 });
+    const call = async (tokens: number, agentId?: string) => {
+      h.setTokens(tokens);
+      return h.handlers['tool.call']!(h.$, { tool: 'Bash', ...(agentId ? { agentId } : {}) },
+        async () => ({ result: {}, text: 'ok' })) as Promise<{ context?: string[] }>;
+    };
+    expect((await call(225_000)).context).toBeUndefined();
+    expect((await call(300_000, 'a923ec12')).context).toBeUndefined();   // a subagent's call
+    const at0748 = await call(244_812);                                  // 07:48:52
+    expect(at0748.context?.join()).toContain('HANDOFF NOW');
+    expect((await call(263_009)).context).toBeUndefined();               // 07:53:52, already delivered
+    h.put(h.latest, h.good);
+    expect((await call(284_552)).context).toBeUndefined();
+    await h.flush();
+    expect(h.$.prompt.submit).not.toHaveBeenCalled();                    // a submit would wait for idle
+    expect(h.$.command.run).not.toHaveBeenCalled();                      // no clear under a running turn
+    await h.turn();
+    await h.flush(); await h.flush();
+    expect(h.$.command.run).toHaveBeenCalledWith({ command: 'clear' });
+  });
+});
+
 describe('registered forced handoff floor', () => {
   it.each(['1', 'unset', 'unreadable', 'other'] as const)('24.9%% forces NOW below the token threshold with env %s', async flag => {
     const h = harness(flag);

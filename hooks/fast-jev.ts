@@ -9,7 +9,7 @@ import type {
 } from 'claude-code';
 
 import { applyDecisions, compact, decideCall, fitTarget, messageChars, reductionRatio, resolveOptions, type TargetFit } from '../src/compact.js';
-import { deliveredOrders, findTreeRoot, handoffStep, normalizeRoot, pendingOrders, resetClearFailures, resolveAgainstCwd, sessionFile, type HandoffHost } from './handoff.js';
+import { deliveredOrders, findTreeRoot, handoffStep, normalizeRoot, orderLine, pendingOrders, resetClearFailures, resolveAgainstCwd, sessionFile, type HandoffHost } from './handoff.js';
 import { transcriptPath } from './color-carry.js';
 import { appendDiskLine } from './disk-log.js';
 import { consoleClear, consoleType } from './console-clear.js';
@@ -62,7 +62,7 @@ const HOOK_DEFAULTS = {
 const PRUNE_HYSTERESIS_TOKENS = 32_000;
 
 // Keep the source identity in failure receipts: an old loaded module can outlive a cache update.
-const HOOK_ID = 'fast-jev-compaction@0.5.41/forced-handoff-floor';
+const HOOK_ID = 'fast-jev-compaction@0.5.42/forced-handoff-floor';
 type EnvHost = { env: { get(name: string): Promise<string | undefined> } };
 async function autoCompactFlag($: EnvHost): Promise<'1' | 'unset' | 'other' | 'unreadable'> {
   try {
@@ -1062,6 +1062,38 @@ export const register: Register = (on: On, options: PluginOptions) => {
     // No supported installation surface exists without this event. Never call
     // the host compactor here: it would invoke the forbidden built-in summary.
   }
+
+  /**
+   * 0.5.42: the turn-end measure alone is late. Peer messages and task notices join a running turn, so one turn can run
+   * for an hour past the line (trading 00d0725f, 12-22: 230k at 07:48, turn end 08:31 at 374k, no order). The order
+   * goes on the first main-loop tool result at or past the order line.
+   */
+  on('tool.call', async ($, event, next) => {
+    const out = await next(event);
+    if (event.agentId !== undefined || out.deny !== undefined || !configured.handoffDir) return out;
+    try {
+      const sid = await $.session.id();
+      const visible = (await $.session.usage()).context.tokens;
+      if (!sid || visible === undefined || !await hybridSession($)) return out;
+      const cwd = await resolvedCwd($);
+      const win = await windowFor($ as unknown as WindowHost, configured, handoffRoots, sid, cwd, windows);
+      if (visible < Math.min(win.handoffAt, orderLine(win))) return out;
+      handoffRoots.useProbe(path => $.fs.exists(path));
+      await handoffStep($ as unknown as HandoffHost, {
+        sessionId: sid, visible, midTurn: true,
+        config: { ...win,
+          handoffDir: await handoffRoots.resolve(cwd, sid, configured.handoffDir, text => log($, text)),
+          handoffSkillPath: await handoffRoots.resolve(cwd, sid, configured.handoffSkillPath, text => log($, text)) },
+        log: text => log($, text),
+        detach: work => { void work().catch(() => { /* the work logs its own failures */ }); },
+      });
+      const order = pendingOrders.get(sid);
+      if (!order || deliveredOrders.get(sid) === order) return out;
+      deliveredOrders.set(sid, order);
+      await log($, `handoff order put on a ${String(event.tool)} result inside the running turn`);
+      return { ...out, context: [...(out.context ?? []), `The fast-jev-compaction plugin sent a message:\n${order}`] };
+    } catch { return out; /* the turn-end path still orders */ }
+  });
 
   on('turn.complete', async ($, event: TurnCompleteInput, next) => {
     await loadedReceipt($, loadedSessions);

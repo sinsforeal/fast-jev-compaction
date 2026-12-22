@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.42
+
+- The handoff order also goes on the first main-loop tool result at or past the order line. It was measured only at
+  turn.complete, and peer messages and task notices keep one turn running (trading 00d0725f, 12-22: 230k at 07:48,
+  turn end 08:31 at 374k, no order). Window sizes unchanged. The clear still waits for the turn end.
+
 ## 0.5.41 - 2026-12-20
 
 - Fix: a handover refused inside the 5 min repeat grace arms one re-check at the end of the grace (one timer per session, cleared by the next step), so an idle session recovers without waiting for a turn end. Profit's `latest.md` lacked a line naming its session, and the handover stalled about 8 minutes (the User 12-20 17:30).

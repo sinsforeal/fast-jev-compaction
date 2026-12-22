@@ -358,6 +358,9 @@ export type StepContext = {
   forceReason?: string;
   /** A compaction hook may request an order, but must never clear or repeat an existing order. */
   requestOnly?: boolean;
+  /** 0.5.42: a tool result inside a running turn. May issue the first order, left in `pendingOrders` for the caller
+   *  to put on that result ($.prompt.submit waits for idle). Never clears, repeats or submits. */
+  midTurn?: boolean;
   /** Legacy sessions do not get token-triggered orders, but still finish a forced ratio handoff. */
   thresholdsEnabled?: boolean;
   /** Do not repeat NOW at the end of the turn that first requested it. File validation still runs. */
@@ -502,7 +505,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
   const dir = config.handoffDir;
   if (!dir) return;
   const armed = recheckTimers.get(sessionId);
-  if (armed) { timers().clearTimeout(armed); recheckTimers.delete(sessionId); }
+  if (armed && !ctx.midTurn) { timers().clearTimeout(armed); recheckTimers.delete(sessionId); }
   const expected = sessionFile(dir, sessionId, 'latest.md');
   let latest = expected;
   let activeDir = dir;
@@ -557,7 +560,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
     await save(host, sessionId, state);
   }
   // Repeated compact requests neither reset the repeat budget nor clear a session.
-  if (pendingClears.has(sessionId) || (ctx.requestOnly && state.forcedOrders > 0)) return;
+  if (pendingClears.has(sessionId) || (ctx.requestOnly && state.forcedOrders > 0) || (ctx.midTurn && state.forcedOrders > 0)) return;
   /**
    * 0.5.33: a dropped (or failed) submit falls through to delivery, never to waiting for a person: first the
    * console route (types the line into the idle console), then the meta peer channel (wakes the session). The
@@ -612,6 +615,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
   const queueOrder = (text: string): void => {
     pendingOrders.set(sessionId, text);
     deliveredOrders.delete(sessionId);
+    if (ctx.midTurn) return;
     detach(async () => {
       await pause(host);
       let failed: string | undefined;
@@ -753,7 +757,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
   };
 
   // 1. An order is out: is the file complete and newer than it (or than the last resume, 0.5.35)?
-  if (!ctx.requestOnly && state.orderAt !== undefined && !state.clearBlocked && state.clearFailures < MAX_CLEAR_FAILURES) {
+  if (!ctx.requestOnly && !ctx.midTurn && state.orderAt !== undefined && !state.clearBlocked && state.clearFailures < MAX_CLEAR_FAILURES) {
     const check = await checkAny(fileMustBeAfter(state));
     if (check.ok) {
       await startClear(fileMustBeAfter(state));
@@ -811,7 +815,7 @@ export async function handoffStep(host: HandoffHost, ctx: Omit<StepContext, 'hos
   if (!ctx.requestOnly && state.orderAt === undefined && state.clearFailures < MAX_CLEAR_FAILURES) {
     const own = await checkAny(undefined);
     if (own.ok) {
-      await startClear(undefined);
+      if (!ctx.midTurn) await startClear(undefined);
       return;
     }
   }
